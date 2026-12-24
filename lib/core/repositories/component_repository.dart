@@ -20,5 +20,8 @@ class ComponentRepository implements IComponentRepository {
   Future<Component> update(String id, Map<String, dynamic> changes) =>
       _dao.update(id, changes);
   @override
+  Future<Component?> adjustQuantity(String id, int delta) =>
+      _dao.adjustQuantity(id, delta);
+  @override
   Future<bool> delete(String id) => _dao.delete(id);
 }

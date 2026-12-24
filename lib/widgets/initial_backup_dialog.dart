@@ -1,7 +1,9 @@
 import 'dart:io';
-import 'package:flutter/material.dart';
+
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
 import '../core/theme.dart';
 import '../providers/backup_provider.dart';
 import '../providers/viewmodels/armoury_viewmodel.dart';
@@ -25,7 +27,8 @@ class InitialBackupDialog extends ConsumerStatefulWidget {
   }
 
   @override
-  ConsumerState<InitialBackupDialog> createState() => _InitialBackupDialogState();
+  ConsumerState<InitialBackupDialog> createState() =>
+      _InitialBackupDialogState();
 }
 
 class _InitialBackupDialogState extends ConsumerState<InitialBackupDialog> {
@@ -50,7 +53,7 @@ class _InitialBackupDialogState extends ConsumerState<InitialBackupDialog> {
 
     try {
       final service = ref.read(backupServiceProvider);
-      final count = await service.restoreBackupFromZip(file, overwrite: true);
+      final count = await service.restoreBackupFromZip(file);
       ref.invalidate(armouryViewModelProvider);
 
       setState(() {
@@ -81,7 +84,7 @@ class _InitialBackupDialogState extends ConsumerState<InitialBackupDialog> {
 
     try {
       final service = ref.read(backupServiceProvider);
-      final result = await service.importBackupWithPicker(overwrite: true);
+      final result = await service.importBackupWithPicker();
 
       if (!mounted) return;
       if (result.cancelled) {
@@ -96,7 +99,8 @@ class _InitialBackupDialogState extends ConsumerState<InitialBackupDialog> {
         ref.invalidate(armouryViewModelProvider);
         setState(() {
           _isRestoring = false;
-          _statusFeedback = 'SUCCESS: ${result.restoredCount} ASSETS RESTORED FROM ${result.fileName}.';
+          _statusFeedback =
+              'SUCCESS: ${result.restoredCount} ASSETS RESTORED FROM ${result.fileName}.';
         });
         HapticFeedback.heavyImpact();
         await Future.delayed(const Duration(milliseconds: 900));
@@ -130,11 +134,7 @@ class _InitialBackupDialogState extends ConsumerState<InitialBackupDialog> {
         color: AppColors.bg,
         border: Border.all(color: AppColors.border, width: 1.5),
         boxShadow: const [
-          BoxShadow(
-            color: Colors.black,
-            blurRadius: 24,
-            spreadRadius: 4,
-          ),
+          BoxShadow(color: Colors.black, blurRadius: 24, spreadRadius: 4),
         ],
       ),
       child: Column(
@@ -193,9 +193,13 @@ class _InitialBackupDialogState extends ConsumerState<InitialBackupDialog> {
                     Container(
                       padding: const EdgeInsets.all(10),
                       decoration: BoxDecoration(
-                        color: _isError ? AppColors.purgeBg : AppColors.cardBgElevated,
+                        color: _isError
+                            ? AppColors.purgeBg
+                            : AppColors.cardBgElevated,
                         border: Border.all(
-                          color: _isError ? AppColors.purgeBorder : AppColors.borderSubtle,
+                          color: _isError
+                              ? AppColors.purgeBorder
+                              : AppColors.borderSubtle,
                         ),
                       ),
                       child: Text(
@@ -232,7 +236,9 @@ class _InitialBackupDialogState extends ConsumerState<InitialBackupDialog> {
                               const SizedBox(height: 4),
                               Text(
                                 'You can enter a custom path below or start with an empty repository.',
-                                style: AppTypography.caption(color: AppColors.dimmer),
+                                style: AppTypography.caption(
+                                  color: AppColors.dimmer,
+                                ),
                               ),
                             ],
                           ),
@@ -251,49 +257,60 @@ class _InitialBackupDialogState extends ConsumerState<InitialBackupDialog> {
                             ),
                           ),
                           const SizedBox(height: 8),
-                          ...backups.map((b) => Container(
-                                margin: const EdgeInsets.only(bottom: 8),
-                                padding: const EdgeInsets.all(10),
-                                decoration: BoxDecoration(
-                                  color: AppColors.cardBg,
-                                  border: Border.all(color: AppColors.borderSubtle),
+                          ...backups.map(
+                            (b) => Container(
+                              margin: const EdgeInsets.only(bottom: 8),
+                              padding: const EdgeInsets.all(10),
+                              decoration: BoxDecoration(
+                                color: AppColors.cardBg,
+                                border: Border.all(
+                                  color: AppColors.borderSubtle,
                                 ),
-                                child: Row(
-                                  children: [
-                                    Expanded(
-                                      child: Column(
-                                        crossAxisAlignment: CrossAxisAlignment.start,
-                                        children: [
-                                          Text(
-                                            b.fileName,
-                                            style: AppTypography.mono(
-                                              fontSize: 11,
-                                              fontWeight: FontWeight.bold,
-                                              color: AppColors.fg,
-                                            ),
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
+                              ),
+                              child: Row(
+                                children: [
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          b.fileName,
+                                          style: AppTypography.mono(
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.bold,
+                                            color: AppColors.fg,
                                           ),
-                                          const SizedBox(height: 2),
-                                          Text(
-                                            '${b.sizeFormatted} · ${b.file.parent.path}',
-                                            style: AppTypography.caption(color: AppColors.dim),
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          '${b.sizeFormatted} · ${b.file.parent.path}',
+                                          style: AppTypography.caption(
+                                            color: AppColors.dim,
                                           ),
-                                        ],
-                                      ),
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                      ],
                                     ),
-                                    const SizedBox(width: 8),
-                                    TerminalButton(
-                                      label: _isRestoring ? 'RESTORING...' : 'RESTORE',
-                                      compact: true,
-                                      variant: TerminalButtonVariant.primary,
-                                      onPressed: _isRestoring ? null : () => _restoreFile(b.file),
-                                    ),
-                                  ],
-                                ),
-                              )),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  TerminalButton(
+                                    label: _isRestoring
+                                        ? 'RESTORING...'
+                                        : 'RESTORE',
+                                    compact: true,
+                                    variant: TerminalButtonVariant.primary,
+                                    onPressed: _isRestoring
+                                        ? null
+                                        : () => _restoreFile(b.file),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
                         ],
                       );
                     },
@@ -302,7 +319,10 @@ class _InitialBackupDialogState extends ConsumerState<InitialBackupDialog> {
                       child: Center(
                         child: Text(
                           '[ SCANNING LOCAL STORAGE FOR .ZIP BACKUPS... ]',
-                          style: TextStyle(fontFamily: 'monospace', fontSize: 11),
+                          style: TextStyle(
+                            fontFamily: 'monospace',
+                            fontSize: 11,
+                          ),
                         ),
                       ),
                     ),
@@ -326,7 +346,8 @@ class _InitialBackupDialogState extends ConsumerState<InitialBackupDialog> {
                     TerminalButton(
                       label: '📂 ENTER EXACT FILE PATH MANUALLY',
                       variant: TerminalButtonVariant.subtle,
-                      onPressed: () => setState(() => _showCustomPathInput = true),
+                      onPressed: () =>
+                          setState(() => _showCustomPathInput = true),
                     )
                   else ...[
                     Container(
@@ -345,16 +366,28 @@ class _InitialBackupDialogState extends ConsumerState<InitialBackupDialog> {
                           const SizedBox(height: 6),
                           TextField(
                             controller: _pathController,
-                            style: AppTypography.mono(color: AppColors.fg, fontSize: 11),
+                            style: AppTypography.mono(
+                              color: AppColors.fg,
+                              fontSize: 11,
+                            ),
                             decoration: InputDecoration(
-                              hintText: '/storage/emulated/0/Download/backup.zip',
-                              hintStyle: AppTypography.mono(color: AppColors.dimmer, fontSize: 11),
+                              hintText:
+                                  '/storage/emulated/0/Download/backup.zip',
+                              hintStyle: AppTypography.mono(
+                                color: AppColors.dimmer,
+                                fontSize: 11,
+                              ),
                               filled: true,
                               fillColor: AppColors.bg,
-                              contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                              contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 8,
+                              ),
                               border: OutlineInputBorder(
                                 borderRadius: BorderRadius.zero,
-                                borderSide: BorderSide(color: AppColors.borderSubtle),
+                                borderSide: BorderSide(
+                                  color: AppColors.borderSubtle,
+                                ),
                               ),
                             ),
                           ),
@@ -369,7 +402,8 @@ class _InitialBackupDialogState extends ConsumerState<InitialBackupDialog> {
                               if (!f.existsSync()) {
                                 setState(() {
                                   _isError = true;
-                                  _statusFeedback = 'FILE DOES NOT EXIST AT PATH: $text';
+                                  _statusFeedback =
+                                      'FILE DOES NOT EXIST AT PATH: $text';
                                 });
                                 return;
                               }

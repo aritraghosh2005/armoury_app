@@ -1,11 +1,67 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:cached_network_image/cached_network_image.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/theme.dart';
 import '../providers/app_providers.dart';
+
+import '../providers/viewmodels/auth_viewmodel.dart';
+
+typedef _PhotoSession = (String, Object);
+
+final _activePhotoAccount = authViewModelProvider.select(
+  (auth) => auth.isAuthenticated ? auth.accountKey : null,
+);
+
+// Listen to the auth transition, not just the account at the next paint.
+// Sign-out and reentry can happen before the UI rebuilds, with the same ID.
+final _photoSessionProvider =
+    NotifierProvider<_PhotoSessionNotifier, _PhotoSession?>(
+      _PhotoSessionNotifier.new,
+    );
+
+class _PhotoSessionNotifier extends Notifier<_PhotoSession?> {
+  @override
+  _PhotoSession? build() {
+    ref.listen(_activePhotoAccount, (_, account) {
+      state = _newSession(account);
+    });
+    return _newSession(ref.read(_activePhotoAccount));
+  }
+
+  _PhotoSession? _newSession(String? account) =>
+      account == null ? null : (account, Object());
+}
+
+// Keep authenticated image bytes out of the URL-only disk cache, and never
+// show a response from an earlier app session.
+final _privatePhotoProvider = FutureProvider.autoDispose
+    .family<Uint8List, (_PhotoSession, String)>((ref, request) async {
+      final (session, source) = request;
+      final account = session.$1;
+      final api = ref.watch(backendApiProvider);
+      var disposed = false;
+      ref.onDispose(() => disposed = true);
+
+      bool sessionMatches() =>
+          !disposed &&
+          ref.read(_photoSessionProvider) == session &&
+          api.isAuthenticated &&
+          api.authenticatedAccountKey == account;
+
+      if (!sessionMatches()) {
+        throw StateError('No matching private media session.');
+      }
+      final bytes = await api.downloadImage(Uri.parse(source));
+      if (!sessionMatches()) {
+        throw StateError('Private media session changed.');
+      }
+      if (bytes.isEmpty) throw StateError('Private media response was empty.');
+      return Uint8List.fromList(bytes);
+    });
 
 class ComponentImageView extends ConsumerWidget {
   final String? imageSource;
@@ -36,7 +92,7 @@ class ComponentImageView extends ConsumerWidget {
         height: height ?? double.infinity,
         width: width ?? double.infinity,
         fit: fit,
-        errorBuilder: (_, _, _) => _buildPlaceholder(),
+        errorBuilder: (_, _, _) => _buildPlaceholder(linked: true),
       );
     }
 
@@ -47,26 +103,39 @@ class ComponentImageView extends ConsumerWidget {
         height: height ?? double.infinity,
         width: width ?? double.infinity,
         fit: fit,
-        errorBuilder: (_, _, _) => _buildPlaceholder(),
+        errorBuilder: (_, _, _) => _buildPlaceholder(linked: true),
       );
     }
 
     if (src.startsWith('storage://')) {
-      return FutureBuilder<String>(
-        future: ref.read(backendApiProvider).getImageUrl(src),
-        builder: (context, snapshot) {
-          if (snapshot.hasError) return _buildPlaceholder();
-          if (!snapshot.hasData) return _buildLoading();
-          return _networkImage(
-            snapshot.data!,
-            headers: ref.read(backendApiProvider).headersForImage(src),
+      final session = ref.watch(_photoSessionProvider);
+      if (session == null) return _buildPlaceholder(linked: true);
+      final account = session.$1;
+      final api = ref.watch(backendApiProvider);
+      if (!api.isAuthenticated || api.authenticatedAccountKey != account) {
+        return _buildPlaceholder(linked: true);
+      }
+      return ref
+          .watch(_privatePhotoProvider((session, src)))
+          .when(
+            data: (bytes) => Image.memory(
+              bytes,
+              key: ValueKey((session, src)),
+              height: height ?? double.infinity,
+              width: width ?? double.infinity,
+              fit: fit,
+              errorBuilder: (_, _, _) => _buildPlaceholder(linked: true),
+            ),
+            loading: _buildLoading,
+            error: (_, _) => _buildPlaceholder(linked: true),
           );
-        },
-      );
     }
 
     // 2. Check if it's a web/http URL
     if (src.startsWith('http://') || src.startsWith('https://')) {
+      if (Uri.tryParse(src)?.path == '/functions/v1/armoury-media') {
+        return _buildPlaceholder(linked: true);
+      }
       return _networkImage(src);
     }
 
@@ -89,24 +158,22 @@ class ComponentImageView extends ConsumerWidget {
         cacheHeight: cacheH,
         fit: fit,
         filterQuality: FilterQuality.medium,
-        errorBuilder: (_, _, _) => _buildPlaceholder(),
+        errorBuilder: (_, _, _) => _buildPlaceholder(linked: true),
       );
     }
 
     // Fallback if path doesn't exist on disk
-    return _buildPlaceholder();
+    return _buildPlaceholder(linked: true);
   }
 
-  Widget _networkImage(String url, {Map<String, String>? headers}) =>
-      CachedNetworkImage(
-        imageUrl: url,
-        httpHeaders: headers,
-        height: height ?? double.infinity,
-        width: width ?? double.infinity,
-        fit: fit,
-        placeholder: (_, _) => _buildLoading(),
-        errorWidget: (_, _, _) => _buildPlaceholder(),
-      );
+  Widget _networkImage(String url) => CachedNetworkImage(
+    imageUrl: url,
+    height: height ?? double.infinity,
+    width: width ?? double.infinity,
+    fit: fit,
+    placeholder: (_, _) => _buildLoading(),
+    errorWidget: (_, _, _) => _buildPlaceholder(linked: true),
+  );
 
   Widget _buildLoading() {
     return Container(
@@ -116,14 +183,14 @@ class ComponentImageView extends ConsumerWidget {
     );
   }
 
-  Widget _buildPlaceholder() {
+  Widget _buildPlaceholder({bool linked = false}) {
     return Container(
       height: height ?? double.infinity,
       width: width ?? double.infinity,
       color: AppColors.cardBgElevated,
       child: Center(
         child: Text(
-          '[NO MEDIA LINKED]',
+          linked ? '[PHOTO UNAVAILABLE]' : '[NO MEDIA LINKED]',
           style: AppTypography.caption(color: AppColors.dimmer),
         ),
       ),

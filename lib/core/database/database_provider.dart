@@ -18,7 +18,7 @@ class DatabaseProvider {
     final root = await getDatabasesPath();
     return openDatabase(
       p.join(root, 'armoury_local.db'),
-      version: 5,
+      version: 6,
       onConfigure: (db) async {
         await db.rawQuery('PRAGMA journal_mode = WAL');
         await db.execute('PRAGMA synchronous = NORMAL');
@@ -39,9 +39,11 @@ class DatabaseProvider {
           'CREATE TABLE app_content (id TEXT PRIMARY KEY, data TEXT NOT NULL)',
         );
         await _createSyncTables(db);
+        await _createRejectedOperationTable(db);
         await _createIndexes(db);
       },
       onUpgrade: (db, oldVersion, newVersion) async {
+        if (oldVersion < 6) await _createRejectedOperationTable(db);
         if (oldVersion < 2) await _createIndexes(db);
         if (oldVersion < 3) await _createSyncTables(db);
         if (oldVersion < 4) await _createSyncVersionTable(db);
@@ -93,6 +95,28 @@ class DatabaseProvider {
       )
     ''');
     await _createSyncVersionTable(db);
+  }
+
+  Future<void> _createRejectedOperationTable(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS sync_rejected_operations (
+        operation_id TEXT PRIMARY KEY NOT NULL,
+        component_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        actor_key TEXT,
+        reason TEXT NOT NULL
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_sync_rejected_actor '
+      'ON sync_rejected_operations(actor_key)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_sync_rejected_component '
+      'ON sync_rejected_operations(component_id)',
+    );
   }
 
   Future<void> _createSyncVersionTable(DatabaseExecutor db) async {

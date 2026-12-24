@@ -1,17 +1,24 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show kDebugMode;
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/theme.dart';
 import '../providers/viewmodels/auth_viewmodel.dart';
+import '../widgets/admin_authenticator_entry.dart';
+import '../widgets/admin_authenticator_challenge.dart';
 import '../widgets/optical_glass_slab.dart';
+import '../widgets/member_email_sign_in_form.dart';
 import '../widgets/orcus_wallpaper.dart';
 import '../widgets/terminal_button.dart';
 import 'app_shell.dart';
 
 class AuthEntryGate extends ConsumerStatefulWidget {
-  const AuthEntryGate({super.key});
+  const AuthEntryGate({super.key, this.legacySignupForTests = false});
+
+  @visibleForTesting
+  final bool legacySignupForTests;
 
   @override
   ConsumerState<AuthEntryGate> createState() => _AuthEntryGateState();
@@ -21,10 +28,13 @@ class _AuthEntryGateState extends ConsumerState<AuthEntryGate>
     with WidgetsBindingObserver {
   final _emailController = TextEditingController();
   final _passwordController = TextEditingController();
+  final _confirmPasswordController = TextEditingController();
   final _otpController = TextEditingController();
   final _recoveryCodeController = TextEditingController();
   final _newPasswordController = TextEditingController();
   final _confirmNewPasswordController = TextEditingController();
+  bool get _inviteOnly => !(kDebugMode && widget.legacySignupForTests);
+  bool _showAdminPassword = false;
   Timer? _approvalTimer;
   bool _creatingAccount = false;
   bool _forgotPassword = false;
@@ -36,8 +46,14 @@ class _AuthEntryGateState extends ConsumerState<AuthEntryGate>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _approvalTimer = Timer.periodic(const Duration(seconds: 15), (_) {
-      if (mounted && ref.read(authViewModelProvider).isPending) {
-        ref.read(authViewModelProvider.notifier).checkApproval();
+      if (!mounted) return;
+      final auth = ref.read(authViewModelProvider);
+      if (auth.isPending) {
+        unawaited(ref.read(authViewModelProvider.notifier).checkApproval());
+      } else if (auth.isAuthenticated) {
+        unawaited(
+          ref.read(authViewModelProvider.notifier).refreshActiveAccess(),
+        );
       }
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -47,9 +63,17 @@ class _AuthEntryGateState extends ConsumerState<AuthEntryGate>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed &&
-        ref.read(authViewModelProvider).isPending) {
-      ref.read(authViewModelProvider.notifier).checkApproval();
+    if (state == AppLifecycleState.resumed) {
+      final auth = ref.read(authViewModelProvider);
+      if (auth.isPending) {
+        ref.read(authViewModelProvider.notifier).checkApproval();
+      } else if (auth.isAuthenticated) {
+        unawaited(
+          ref
+              .read(authViewModelProvider.notifier)
+              .refreshActiveAccess(sync: true),
+        );
+      }
     }
   }
 
@@ -59,6 +83,7 @@ class _AuthEntryGateState extends ConsumerState<AuthEntryGate>
     WidgetsBinding.instance.removeObserver(this);
     _emailController.dispose();
     _passwordController.dispose();
+    _confirmPasswordController.dispose();
     _otpController.dispose();
     _recoveryCodeController.dispose();
     _newPasswordController.dispose();
@@ -68,8 +93,92 @@ class _AuthEntryGateState extends ConsumerState<AuthEntryGate>
 
   @override
   Widget build(BuildContext context) {
+    ref.listen(authViewModelProvider, (previous, next) {
+      if (!_forgotPassword) return;
+      if (previous?.recoveryAuthenticators.isEmpty == true &&
+          next.recoveryAuthenticators.isNotEmpty) {
+        _recoveryCodeController.clear();
+      }
+      if (next.passwordRecoveryComplete ||
+          (previous?.passwordRecoveryCodeSent == true &&
+              !next.passwordRecoveryCodeSent)) {
+        _recoveryCodeController.clear();
+        _newPasswordController.clear();
+        _confirmNewPasswordController.clear();
+      }
+    });
     final auth = ref.watch(authViewModelProvider);
     if (auth.isAuthenticated) return const AppShell();
+    if (auth.isRestoringSession) {
+      return Scaffold(
+        backgroundColor: AppColors.bg,
+        body: Stack(
+          fit: StackFit.expand,
+          children: [
+            const OrcusWallpaper(),
+            Center(child: CircularProgressIndicator(color: AppColors.fg)),
+          ],
+        ),
+      );
+    }
+
+    if (auth.needsAdminMfa && auth.status == 'active') {
+      final notifier = ref.read(authViewModelProvider.notifier);
+      return Scaffold(
+        body: SafeArea(
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 440),
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.all(24),
+                child: AdminAuthenticatorEntry(
+                  key: ValueKey(auth.accountKey),
+                  loadFactors: notifier.adminAuthenticatorFactors,
+                  enroll: notifier.beginAdminEnrollment,
+                  verify: notifier.verifyAdminAuthenticator,
+                  signOut: notifier.signOut,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    if (_inviteOnly &&
+        !_showAdminPassword &&
+        !auth.isPending &&
+        !auth.isDisabled) {
+      final notifier = ref.read(authViewModelProvider.notifier);
+      return Scaffold(
+        body: SafeArea(
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 440),
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.all(24),
+                child: MemberEmailSignInForm(
+                  requestCode: notifier.requestMemberCode,
+                  verifyCode: notifier.verifyMemberCode,
+                  useAdminPassword: () =>
+                      setState(() => _showAdminPassword = true),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+    const outerPadding = 16.0;
+    const formPadding = 24.0;
+    final imeBottom = MediaQuery.viewInsetsOf(context).bottom;
+    final safeBottom = MediaQuery.viewPaddingOf(context).bottom;
+    // The decorative glass and wallpaper keep their original constraints. The
+    // scroll viewport ends above the IME, making the bottom actions reachable.
+    final formObstruction =
+        (imeBottom - safeBottom - outerPadding - formPadding)
+            .clamp(0.0, double.infinity)
+            .toDouble();
     return Scaffold(
       backgroundColor: AppColors.bg,
       resizeToAvoidBottomInset: false,
@@ -82,14 +191,20 @@ class _AuthEntryGateState extends ConsumerState<AuthEntryGate>
           // area makes the glass itself jump/rescale with the keyboard.
           Positioned.fill(
             child: SafeArea(
+              maintainBottomViewPadding: true,
               child: Center(
                 child: Padding(
-                  padding: const EdgeInsets.all(16),
+                  padding: const EdgeInsets.all(outerPadding),
                   child: ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 420),
                     child: OpticalGlassSlab(
                       child: Padding(
-                        padding: const EdgeInsets.all(24),
+                        padding: EdgeInsets.fromLTRB(
+                          formPadding,
+                          formPadding,
+                          formPadding,
+                          formPadding + formObstruction,
+                        ),
                         child: SingleChildScrollView(
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
@@ -100,6 +215,8 @@ class _AuthEntryGateState extends ConsumerState<AuthEntryGate>
                                     ? auth.passwordRecoveryCodeSent
                                           ? 'ARMOURY // RESET PASSWORD'
                                           : 'ARMOURY // RECOVER ACCESS'
+                                    : auth.emailConfirmationComplete
+                                    ? 'ARMOURY // EMAIL CONFIRMED'
                                     : auth.emailConfirmationSent
                                     ? 'ARMOURY // CONFIRM EMAIL'
                                     : auth.isPending
@@ -114,8 +231,10 @@ class _AuthEntryGateState extends ConsumerState<AuthEntryGate>
                               Text(
                                 _forgotPassword
                                     ? auth.passwordRecoveryCodeSent
-                                          ? 'Enter the code sent to your email, then choose a new password.'
-                                          : 'Enter your account email and we’ll send a password reset code if an account exists.'
+                                          ? 'Hold the reset link in your email and copy it without opening it. Paste the link or enter a code, then choose a password.'
+                                          : 'Enter your account email and we’ll send a reset email if an account exists.'
+                                    : auth.emailConfirmationComplete
+                                    ? 'Your email is confirmed. Continue to sign in with your password.'
                                     : auth.emailConfirmationSent
                                     ? 'If this address is new, enter the code sent to your email. If you already have an account, sign in or use Forgot Password. Email confirmation does not replace admin approval.'
                                     : auth.isPending
@@ -124,6 +243,8 @@ class _AuthEntryGateState extends ConsumerState<AuthEntryGate>
                                     ? 'This account currently cannot access Armoury. Use another approved account or contact the person who shared the app with you.'
                                     : _creatingAccount
                                     ? 'Create an Armoury account with your email. After you confirm it, the admin must approve your access before you can open inventory.'
+                                    : _inviteOnly
+                                    ? 'Sign in with your admin email and password.'
                                     : 'Sign in with your Armoury email account. New accounts need admin approval before opening the inventory.',
                                 textAlign: TextAlign.center,
                                 style: AppTypography.body(color: AppColors.dim),
@@ -156,7 +277,7 @@ class _AuthEntryGateState extends ConsumerState<AuthEntryGate>
                                 const SizedBox(height: 14),
                                 Text(
                                   _forgotPassword
-                                      ? 'RESET CODE SENT TO: ${auth.email}'
+                                      ? 'RESET EMAIL SENT TO: ${auth.email}'
                                       : 'CHECK EMAIL IF THIS IS A NEW ACCOUNT: ${auth.email}',
                                   textAlign: TextAlign.center,
                                   style: AppTypography.mono(
@@ -220,6 +341,21 @@ class _AuthEntryGateState extends ConsumerState<AuthEntryGate>
                                     ),
                                   ],
                                 )
+                              else if (auth.emailConfirmationComplete)
+                                TerminalButton(
+                                  label: 'CONTINUE TO SIGN IN',
+                                  onPressed: () {
+                                    _emailController.text = auth.email ?? '';
+                                    _passwordController.clear();
+                                    _confirmPasswordController.clear();
+                                    _otpController.clear();
+                                    ref
+                                        .read(authViewModelProvider.notifier)
+                                        .clearEmailConfirmation();
+                                    setState(() => _creatingAccount = false);
+                                  },
+                                  variant: TerminalButtonVariant.primary,
+                                )
                               else if (auth.emailConfirmationSent)
                                 Column(
                                   crossAxisAlignment:
@@ -258,7 +394,7 @@ class _AuthEntryGateState extends ConsumerState<AuthEntryGate>
                                                 )
                                                 .resendEmailCode(),
                                       child: Text(
-                                        'RESEND CODE',
+                                        'RESEND EMAIL',
                                         style: AppTypography.caption(
                                           color: AppColors.fg,
                                         ),
@@ -323,6 +459,20 @@ class _AuthEntryGateState extends ConsumerState<AuthEntryGate>
                                     ),
                                   ),
                                 ),
+                                if (_creatingAccount) ...[
+                                  const SizedBox(height: 12),
+                                  TextField(
+                                    controller: _confirmPasswordController,
+                                    enabled: !auth.isLoading,
+                                    obscureText: _hidePassword,
+                                    textInputAction: TextInputAction.done,
+                                    onSubmitted: (_) => _submit(auth.isLoading),
+                                    decoration: const InputDecoration(
+                                      labelText: 'CONFIRM PASSWORD',
+                                      prefixIcon: Icon(Icons.lock_outline),
+                                    ),
+                                  ),
+                                ],
                                 const SizedBox(height: 18),
                                 TerminalButton(
                                   label: auth.isLoading
@@ -336,22 +486,35 @@ class _AuthEntryGateState extends ConsumerState<AuthEntryGate>
                                   variant: TerminalButtonVariant.primary,
                                 ),
                                 const SizedBox(height: 8),
-                                TextButton(
-                                  onPressed: auth.isLoading
-                                      ? null
-                                      : () => setState(
-                                          () => _creatingAccount =
-                                              !_creatingAccount,
-                                        ),
-                                  child: Text(
-                                    _creatingAccount
-                                        ? 'ALREADY REGISTERED? SIGN IN'
-                                        : 'NEW HERE? CREATE ACCOUNT',
-                                    style: AppTypography.caption(
-                                      color: AppColors.fg,
+                                if (_inviteOnly)
+                                  TextButton(
+                                    onPressed: auth.isLoading
+                                        ? null
+                                        : () => setState(() {
+                                            _showAdminPassword = false;
+                                            _passwordController.clear();
+                                          }),
+                                    child: const Text('Sign in with email'),
+                                  )
+                                else
+                                  TextButton(
+                                    onPressed: auth.isLoading
+                                        ? null
+                                        : () => setState(() {
+                                            _creatingAccount =
+                                                !_creatingAccount;
+                                            _passwordController.clear();
+                                            _confirmPasswordController.clear();
+                                          }),
+                                    child: Text(
+                                      _creatingAccount
+                                          ? 'ALREADY REGISTERED? SIGN IN'
+                                          : 'NEW HERE? CREATE ACCOUNT',
+                                      style: AppTypography.caption(
+                                        color: AppColors.fg,
+                                      ),
                                     ),
                                   ),
-                                ),
                                 if (!_creatingAccount)
                                   TextButton(
                                     onPressed: auth.isLoading
@@ -418,6 +581,44 @@ class _AuthEntryGateState extends ConsumerState<AuthEntryGate>
       );
     }
 
+    if (auth.recoveryAuthenticators.isNotEmpty) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          AdminAuthenticatorChallenge(
+            factors: {
+              for (final factor in auth.recoveryAuthenticators)
+                factor.id: factor.label,
+            },
+            verify: (factorId, code) => ref
+                .read(authViewModelProvider.notifier)
+                .confirmRecoveryAuthenticator(
+                  factorId: factorId,
+                  code: code,
+                  newPassword: _newPasswordController.text,
+                ),
+          ),
+          TextButton(
+            onPressed: auth.isLoading
+                ? null
+                : () {
+                    _recoveryCodeController.clear();
+                    _newPasswordController.clear();
+                    _confirmNewPasswordController.clear();
+                    ref
+                        .read(authViewModelProvider.notifier)
+                        .resendPasswordResetCode();
+                  },
+            child: const Text('REQUEST A NEW EMAIL CODE'),
+          ),
+          TextButton(
+            onPressed: auth.isLoading ? null : _leavePasswordRecovery,
+            child: const Text('BACK TO SIGN IN'),
+          ),
+        ],
+      );
+    }
+
     if (!auth.passwordRecoveryCodeSent) {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -435,7 +636,7 @@ class _AuthEntryGateState extends ConsumerState<AuthEntryGate>
           ),
           const SizedBox(height: 18),
           TerminalButton(
-            label: auth.isLoading ? 'SENDING CODE' : 'SEND RESET CODE',
+            label: auth.isLoading ? 'SENDING CODE' : 'SEND RESET EMAIL',
             onPressed: auth.isLoading ? null : _requestPasswordReset,
             variant: TerminalButtonVariant.primary,
           ),
@@ -456,11 +657,14 @@ class _AuthEntryGateState extends ConsumerState<AuthEntryGate>
         TextField(
           controller: _recoveryCodeController,
           enabled: !auth.isLoading,
-          keyboardType: TextInputType.number,
-          textAlign: TextAlign.center,
-          maxLength: 10,
+          keyboardType: TextInputType.visiblePassword,
+          obscureText: true,
+          enableSuggestions: false,
+          autocorrect: false,
+          enableIMEPersonalizedLearning: false,
+          maxLength: 4096,
           decoration: const InputDecoration(
-            labelText: 'RESET CODE',
+            labelText: 'RESET LINK OR CODE',
             counterText: '',
           ),
         ),
@@ -510,7 +714,7 @@ class _AuthEntryGateState extends ConsumerState<AuthEntryGate>
                     .read(authViewModelProvider.notifier)
                     .resendPasswordResetCode(),
           child: Text(
-            'RESEND CODE',
+            'RESEND EMAIL',
             style: AppTypography.caption(color: AppColors.fg),
           ),
         ),
@@ -540,10 +744,10 @@ class _AuthEntryGateState extends ConsumerState<AuthEntryGate>
     if (isLoading) return;
     final code = _recoveryCodeController.text.trim();
     final password = _newPasswordController.text;
-    if (!RegExp(r'^\d{6,10}$').hasMatch(code)) {
+    if (!RegExp(r'^\d{6,10}$').hasMatch(code) && !code.startsWith('https://')) {
       ref
           .read(authViewModelProvider.notifier)
-          .setError('Enter the email code from your latest message.');
+          .setError('Paste the latest reset link or enter the code.');
       return;
     }
     if (password.length < 8) {
@@ -558,6 +762,7 @@ class _AuthEntryGateState extends ConsumerState<AuthEntryGate>
           .setError('The passwords do not match.');
       return;
     }
+    _recoveryCodeController.clear();
     ref
         .read(authViewModelProvider.notifier)
         .completePasswordReset(code: code, newPassword: password);
@@ -591,6 +796,12 @@ class _AuthEntryGateState extends ConsumerState<AuthEntryGate>
           );
       return;
     }
+    if (_creatingAccount && password != _confirmPasswordController.text) {
+      ref
+          .read(authViewModelProvider.notifier)
+          .setError('The passwords do not match.');
+      return;
+    }
     final auth = ref.read(authViewModelProvider.notifier);
     if (_creatingAccount) {
       auth.signUp(email, password);
@@ -608,6 +819,8 @@ class _AuthEntryGateState extends ConsumerState<AuthEntryGate>
           .setError('Enter the email code from your latest message.');
       return;
     }
-    ref.read(authViewModelProvider.notifier).verifyEmailCode(code);
+    ref
+        .read(authViewModelProvider.notifier)
+        .verifyEmailCode(code, password: _passwordController.text);
   }
 }

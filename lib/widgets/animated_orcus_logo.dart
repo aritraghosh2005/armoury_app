@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../core/ascii_art.dart';
 
 /// Crisp, static rendering of the exact Orcus ASCII insignia.

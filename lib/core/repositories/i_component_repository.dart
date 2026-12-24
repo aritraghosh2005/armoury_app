@@ -6,5 +6,6 @@ abstract interface class IComponentRepository {
   Future<Component?> getById(String id);
   Future<Component> create(Map<String, dynamic> data);
   Future<Component> update(String id, Map<String, dynamic> changes);
+  Future<Component?> adjustQuantity(String id, int delta);
   Future<bool> delete(String id);
 }

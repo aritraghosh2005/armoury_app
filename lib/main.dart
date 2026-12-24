@@ -1,8 +1,11 @@
-import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart'
+    show LicenseEntryWithLineBreaks, LicenseRegistry;
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter/services.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import 'core/sync/backend_configuration.dart';
 import 'core/theme.dart';
 import 'providers/theme_provider.dart';
 import 'screens/auth_entry_gate.dart';
@@ -10,14 +13,18 @@ import 'screens/auth_entry_gate.dart';
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
-  const supabaseUrl = String.fromEnvironment('SUPABASE_URL');
-  const supabasePublishableKey = String.fromEnvironment(
-    'SUPABASE_PUBLISHABLE_KEY',
-  );
-  if (supabaseUrl.isNotEmpty && supabasePublishableKey.isNotEmpty) {
+  LicenseRegistry.addLicense(() async* {
+    final license = await rootBundle.loadString(
+      'assets/fonts/LICENSE-JetBrainsMono.txt',
+    );
+    yield LicenseEntryWithLineBreaks(['JetBrains Mono'], license);
+  });
+
+  final backend = BackendConfiguration.current;
+  if (backend != null) {
     await Supabase.initialize(
-      url: supabaseUrl,
-      publishableKey: supabasePublishableKey,
+      url: backend.url,
+      publishableKey: backend.publishableKey,
     );
   }
 

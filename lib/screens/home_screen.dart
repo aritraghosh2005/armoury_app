@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/theme.dart';
@@ -101,13 +101,14 @@ class HomeScreen extends ConsumerWidget {
     ItemDetailSheet.show(
       context,
       component: item,
-      onUpdate: (updated) => vm.updateComponent(item.id, updated.toJson()),
+      onAdjustQuantity: (delta) => vm.adjustQuantity(item.id, delta),
+      onUpdate: (updated) =>
+          vm.updateComponent(item.id, {'namespace': updated.namespace.keyName}),
       onDelete: vm.delete,
       onEdit: (component) => NewComponentSheet.showEdit(
         context,
         component: component,
-        onUpdate: (updated) =>
-            vm.updateComponent(component.id, updated.toJson()),
+        onUpdate: (changes) => vm.updateComponent(component.id, changes),
         onDelete: vm.delete,
       ),
     );

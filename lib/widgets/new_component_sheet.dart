@@ -1,8 +1,10 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/theme.dart';
 import '../core/sync/operation_id.dart';
+import '../core/sync/component_patch.dart';
+import '../core/sync/pending_component_overlay.dart';
 import '../models/component.dart';
 import '../providers/theme_provider.dart';
 import '../providers/viewmodels/media_viewmodel.dart';
@@ -13,7 +15,7 @@ class NewComponentSheet extends ConsumerStatefulWidget {
   final ComponentNamespace defaultNamespace;
   final Component? initialComponent;
   final Future<void> Function(Map<String, dynamic> data)? onRegister;
-  final Future<void> Function(Component updated)? onUpdate;
+  final Future<void> Function(Map<String, dynamic> changes)? onUpdate;
   final Future<void> Function(String id)? onDelete;
 
   const NewComponentSheet({
@@ -46,7 +48,7 @@ class NewComponentSheet extends ConsumerStatefulWidget {
   static Future<void> showEdit(
     BuildContext context, {
     required Component component,
-    required Future<void> Function(Component updated) onUpdate,
+    required Future<void> Function(Map<String, dynamic> changes) onUpdate,
     Future<void> Function(String id)? onDelete,
   }) {
     final isLight = AppColors.isLight;
@@ -79,6 +81,7 @@ class _NewComponentSheetState extends ConsumerState<NewComponentSheet> {
   final _locCtrl = TextEditingController();
   final _tagsCtrl = TextEditingController();
 
+  late final Component _openingForm;
   String? _selectedImagePath;
   bool _isLoading = false;
 
@@ -87,7 +90,8 @@ class _NewComponentSheetState extends ConsumerState<NewComponentSheet> {
   bool get isEditing => widget.initialComponent != null;
 
   String _timestampLabel(String value) =>
-      DateTime.tryParse(value)?.toLocal().toString().replaceFirst('T', ' ') ?? value;
+      DateTime.tryParse(value)?.toLocal().toString().replaceFirst('T', ' ') ??
+      value;
 
   @override
   void initState() {
@@ -109,6 +113,7 @@ class _NewComponentSheetState extends ConsumerState<NewComponentSheet> {
           (comp.image != null && comp.image != 'none' && comp.image!.isNotEmpty)
           ? comp.image
           : null;
+      _openingForm = Component.fromJson(_formFields(comp.qty));
     } else {
       _namespace = widget.defaultNamespace;
     }
@@ -150,10 +155,7 @@ class _NewComponentSheetState extends ConsumerState<NewComponentSheet> {
             backgroundColor: AppColors.cardBgElevated,
             content: Text(
               'FAILED TO CAPTURE PHOTO: $e',
-              style: TextStyle(
-                color: AppColors.fg,
-                fontFamily: 'monospace',
-              ),
+              style: TextStyle(color: AppColors.fg, fontFamily: 'monospace'),
             ),
           ),
         );
@@ -174,16 +176,35 @@ class _NewComponentSheetState extends ConsumerState<NewComponentSheet> {
             backgroundColor: AppColors.cardBgElevated,
             content: Text(
               'FAILED TO PICK IMAGE: $e',
-              style: TextStyle(
-                color: AppColors.fg,
-                fontFamily: 'monospace',
-              ),
+              style: TextStyle(color: AppColors.fg, fontFamily: 'monospace'),
             ),
           ),
         );
       }
     }
   }
+
+  Map<String, dynamic> _formFields(int qty) => {
+    'namespace': _namespace.keyName,
+    'category': _category,
+    'subcategory': _subCatCtrl.text.trim(),
+    'name': _nameCtrl.text.trim(),
+    'qty': qty,
+    'desc': _descCtrl.text.trim(),
+    'specs': _specsCtrl.text.trim(),
+    'location': _locCtrl.text.trim(),
+    'status': qty == 0
+        ? 'depleted'
+        : qty < 5
+        ? 'low'
+        : 'available',
+    'tags': _tagsCtrl.text
+        .split(',')
+        .map((tag) => tag.trim())
+        .where((tag) => tag.isNotEmpty)
+        .toList(),
+    'image': _selectedImagePath ?? 'none',
+  };
 
   Future<void> _submit() async {
     final name = _nameCtrl.text.trim();
@@ -194,61 +215,29 @@ class _NewComponentSheetState extends ConsumerState<NewComponentSheet> {
       return;
     }
 
+    final qty = int.tryParse(_qtyCtrl.text.trim());
+    if (qty == null || qty < 0 || qty > maxInventoryQuantity) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Enter a valid nonnegative whole quantity.'),
+        ),
+      );
+      return;
+    }
+
     setState(() => _isLoading = true);
 
     try {
-      final qty = int.tryParse(_qtyCtrl.text.trim()) ?? 1;
-      final status = qty == 0
-          ? 'depleted'
-          : qty < 5
-          ? 'low'
-          : 'available';
-
-      final tags = _tagsCtrl.text
-          .split(',')
-          .map((t) => t.trim())
-          .where((t) => t.isNotEmpty)
-          .toList();
-
+      final fields = _formFields(qty);
       if (isEditing) {
-        final comp = widget.initialComponent!;
-        final updated = comp.copyWith(
-          namespace: _namespace,
-          category: _category,
-          subcategory: _subCatCtrl.text.trim(),
-          name: name,
-          qty: qty,
-          desc: _descCtrl.text.trim(),
-          specs: _specsCtrl.text.trim(),
-          location: _locCtrl.text.trim(),
-          status: ComponentStatusType.fromString(status),
-          tags: tags,
-          image: _selectedImagePath ?? 'none',
-        );
-        if (widget.onUpdate != null) {
-          await widget.onUpdate!(updated);
-        }
+        // Compare with what this editor opened, never with a newer shared
+        // item. Unchanged fields may now belong to another teammate's edit.
+        final changes = changedComponentFields(_openingForm, fields);
+        if (changes.isNotEmpty) await widget.onUpdate?.call(changes);
       } else {
-        final generatedId = newOperationId();
-        final data = {
-          'id': generatedId,
-          'namespace': _namespace.keyName,
-          'category': _category,
-          'subcategory': _subCatCtrl.text.trim(),
-          'name': name,
-          'qty': qty,
-          'desc': _descCtrl.text.trim(),
-          'specs': _specsCtrl.text.trim(),
-          'location': _locCtrl.text.trim(),
-          'status': status,
-          'tags': tags,
-          'pic': '',
-          if (_selectedImagePath != null) 'image': _selectedImagePath,
-        };
-
-        if (widget.onRegister != null) {
-          await widget.onRegister!(data);
-        }
+        final data = {'id': newOperationId(), ...fields, 'pic': ''};
+        if (_selectedImagePath == null) data.remove('image');
+        await widget.onRegister?.call(data);
       }
       if (mounted) Navigator.of(context).pop();
     } catch (e) {
@@ -391,14 +380,14 @@ class _NewComponentSheetState extends ConsumerState<NewComponentSheet> {
                 children: [
                   Text(
                     isEditing
-                        ? '[✎ MODIFY COMPONENT DETAILS]'
+                        ? '[Γ£Ä MODIFY COMPONENT DETAILS]'
                         : '[+ REGISTER NEW COMPONENT]',
                     style: AppTypography.heading(color: AppColors.fg),
                   ),
                   GestureDetector(
                     onTap: () => Navigator.of(context).pop(),
                     child: Text(
-                      '[✕]',
+                      '[Γ£ò]',
                       style: AppTypography.mono(
                         fontSize: 13,
                         fontWeight: FontWeight.bold,
@@ -411,7 +400,7 @@ class _NewComponentSheetState extends ConsumerState<NewComponentSheet> {
               if (isEditing) ...[
                 const SizedBox(height: 5),
                 Text(
-                  'CREATED ${_timestampLabel(widget.initialComponent!.created)}  ·  UPDATED ${_timestampLabel(widget.initialComponent!.updated)}',
+                  'CREATED ${_timestampLabel(widget.initialComponent!.created)}  ┬╖  UPDATED ${_timestampLabel(widget.initialComponent!.updated)}',
                   style: AppTypography.caption(color: AppColors.dim),
                 ),
               ],
@@ -564,7 +553,7 @@ class _NewComponentSheetState extends ConsumerState<NewComponentSheet> {
                                       ),
                                       const SizedBox(width: 4),
                                       TerminalButton(
-                                        label: '✕',
+                                        label: 'Γ£ò',
                                         compact: true,
                                         variant: TerminalButtonVariant.secondary,
                                         onPressed: () => setState(
@@ -605,7 +594,7 @@ class _NewComponentSheetState extends ConsumerState<NewComponentSheet> {
                                 children: [
                                   Expanded(
                                     child: TerminalButton(
-                                      label: '◉ CAMERA',
+                                      label: 'Γùë CAMERA',
                                       compact: true,
                                       variant: TerminalButtonVariant.primary,
                                       onPressed: _handleCaptureCamera,
@@ -614,7 +603,7 @@ class _NewComponentSheetState extends ConsumerState<NewComponentSheet> {
                                   const SizedBox(width: 8),
                                   Expanded(
                                     child: TerminalButton(
-                                      label: '↑ GALLERY',
+                                      label: 'Γåæ GALLERY',
                                       compact: true,
                                       variant: TerminalButtonVariant.secondary,
                                       onPressed: _handlePickGallery,

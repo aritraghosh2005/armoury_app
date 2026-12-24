@@ -1,7 +1,11 @@
 import 'package:flutter/foundation.dart';
-import 'package:gotrue/gotrue.dart' show OtpType, UserAttributes;
+import 'package:gotrue/gotrue.dart' show AuthResponse, OtpType;
 import 'package:supabase_flutter/supabase_flutter.dart' show SupabaseClient;
 
+import 'armoury_admin_authenticator.dart';
+import 'armoury_member_sign_in.dart';
+import 'armoury_password_recovery.dart';
+import '../core/sync/backend_configuration.dart';
 import '../core/database/component_dao.dart';
 import '../core/sync/backend_api.dart';
 
@@ -11,6 +15,7 @@ class ArmouryAccount {
   final String status;
   final String role;
   final bool offline;
+  final bool needsAdminMfa;
 
   const ArmouryAccount({
     required this.email,
@@ -18,12 +23,13 @@ class ArmouryAccount {
     required this.status,
     required this.role,
     this.offline = false,
+    this.needsAdminMfa = false,
   });
 
-  bool get canAccessInventory => status == 'active';
-  bool get canEdit =>
-      canAccessInventory && (role == 'editor' || role == 'admin');
-  bool get isAdmin => canAccessInventory && role == 'admin';
+  bool get isPrivilegedRole => role == 'admin' || role == 'super_admin';
+  bool get canAccessInventory => status == 'active' && !needsAdminMfa;
+  bool get isAdmin => canAccessInventory && isPrivilegedRole;
+  bool get canEdit => isAdmin;
 }
 
 /// Uses Supabase Auth email/password accounts, then registers each installation
@@ -34,7 +40,96 @@ class SupabaseAuthService {
 
   SupabaseAuthService(this._dao, this._api);
 
+  bool _needsAdminMfa(String role) {
+    if (role != 'admin' && role != 'super_admin') {
+      return false;
+    }
+    final auth = _api.client?.auth;
+    return auth == null || !ArmouryAdminAuthenticator(auth).canUseAdminSession;
+  }
+
   bool get isConfigured => _api.isConfigured;
+
+  ArmouryAdminAuthenticator _adminAuthenticator(String accountKey) {
+    final auth = _api.client?.auth;
+    if (auth == null || auth.currentUser?.id != accountKey) {
+      throw StateError('Sign in again to verify this account.');
+    }
+    final helper = ArmouryAdminAuthenticator(auth);
+    if (!helper.hasPassword) {
+      throw StateError(
+        'Sign out and sign in with your administrator password.',
+      );
+    }
+    return helper;
+  }
+
+  Future<Map<String, String>> adminAuthenticatorFactors(
+    String accountKey,
+  ) async {
+    final factors = await _adminAuthenticator(accountKey).verifiedFactors();
+    _adminAuthenticator(accountKey);
+    return {
+      for (final factor in factors)
+        factor.id: factor.friendlyName ?? 'Authenticator',
+    };
+  }
+
+  Future<({String id, String secret})> beginAdminEnrollment(
+    String accountKey,
+  ) async {
+    final response = await _adminAuthenticator(accountKey).beginEnrollment(
+      label: 'Armoury ${DateTime.now().millisecondsSinceEpoch}',
+      issuer: 'Armoury',
+    );
+    _adminAuthenticator(accountKey);
+    final secret = response.totp?.secret;
+    if (secret == null || secret.isEmpty) {
+      throw StateError('Could not start authenticator setup.');
+    }
+    return (id: response.id, secret: secret);
+  }
+
+  Future<ArmouryAccount> verifyAdminAuthenticator(
+    String accountKey,
+    String factorId,
+    String code,
+  ) async {
+    await _adminAuthenticator(accountKey)
+        .verifyFactor(id: factorId, code: code);
+    final user = _api.client?.auth.currentUser;
+    if (user == null || user.id != accountKey) {
+      throw StateError('Sign in again to verify this account.');
+    }
+    return _registerExisting(email: user.email ?? '', accountKey: accountKey);
+  }
+
+  Future<ArmouryAccount?> refreshActiveAccess(String accountKey) async {
+    final deviceId = _api.deviceId;
+    if (deviceId == null || _api.client?.auth.currentUser?.id != accountKey) {
+      return null;
+    }
+    final profile = await _api.currentAccess();
+    if (deviceId != _api.deviceId ||
+        _api.client?.auth.currentUser?.id != accountKey) {
+      return null;
+    }
+    final role = profile['role']?.toString() ?? 'viewer';
+    final account = ArmouryAccount(
+      accountKey: accountKey,
+      email: profile['email']?.toString() ?? '',
+      status: profile['status']?.toString() ?? 'pending',
+      role: role,
+      needsAdminMfa: _needsAdminMfa(role),
+    );
+    _api.setIdentity(deviceId, canWrite: account.canEdit);
+    _dao.setSyncActor(account.canAccessInventory ? accountKey : null);
+    await _dao.setSyncValue(
+      'auth_profile_$accountKey',
+      '${account.status}|${account.role}|${account.email}',
+    );
+    return account;
+  }
 
   Future<ArmouryAccount?> restoreSession() async {
     final user = _api.client?.auth.currentUser;
@@ -60,7 +155,36 @@ class SupabaseAuthService {
         'Supabase did not create the account. Please try again.',
       );
     }
-    if (session == null) return null;
+    if (session != null) {
+      // A signup session means Supabase email confirmation is disabled. Do not
+      // let that project configuration skip the required OTP step.
+      await client.auth.signOut();
+      throw StateError(
+        'Email confirmation is disabled in Supabase. Enable email confirmation, then try again.',
+      );
+    }
+    return null;
+  }
+
+  Future<void> requestMemberCode(String email) async {
+    final client = _api.client;
+    if (client == null || !_api.isConfigured) {
+      throw StateError('Supabase Auth is not configured for this build.');
+    }
+    await ArmouryMemberSignIn(client.auth).requestCode(email);
+  }
+
+  Future<ArmouryAccount> signInWithMemberCode(
+    String email,
+    String code, {
+    required bool invitation,
+  }) async {
+    final client = _api.client;
+    if (client == null || !_api.isConfigured) {
+      throw StateError('Supabase Auth is not configured for this build.');
+    }
+    final user = await ArmouryMemberSignIn(client.auth)
+        .verifyCode(email, code, invitation: invitation);
     return _registerExisting(email: user.email ?? email, accountKey: user.id);
   }
 
@@ -78,23 +202,68 @@ class SupabaseAuthService {
     return _registerExisting(email: user.email ?? email, accountKey: user.id);
   }
 
-  Future<ArmouryAccount> verifySignUpEmail(String email, String token) async {
+  Future<ArmouryAccount> verifySignUpEmail(
+    String email,
+    String token, {
+    required String password,
+  }) async {
     final client = _api.client;
     if (client == null || !_api.isConfigured) {
       throw StateError('Supabase Auth is not configured for this build.');
     }
-    final response = await client.auth.verifyOTP(
-      // signUp() and resend(type: signup) issue signup confirmation tokens.
-      // The `email` OTP type is a different email sign-in flow in GoTrue.
-      type: OtpType.signup,
-      email: email.trim(),
-      token: token.trim(),
+    final response = await _verifyOrRecoverSession(
+      client: client,
+      email: email,
+      token: token,
+      password: password,
     );
     final user = response.user;
     if (user == null || response.session == null) {
       throw StateError('Email verification did not create a session.');
     }
-    return _registerExisting(email: user.email ?? email, accountKey: user.id);
+    try {
+      return await _registerExisting(
+        email: user.email ?? email,
+        accountKey: user.id,
+      );
+    } catch (_) {
+      // The OTP is already consumed at this point. Clear this temporary
+      // confirmation session and direct the user to password sign-in instead
+      // of leaving the expired code form open.
+      _api.clearIdentity();
+      _dao.setSyncActor(null);
+      try {
+        await client.auth.signOut();
+      } catch (_) {
+        // Preserve the actionable confirmed-email state even if sign-out fails.
+      }
+      throw const EmailConfirmedNeedsSignInException();
+    }
+  }
+
+  Future<AuthResponse> _verifyOrRecoverSession({
+    required SupabaseClient client,
+    required String email,
+    required String token,
+    required String password,
+  }) async {
+    try {
+      return await client.auth.verifyOTP(
+        // signUp() and resend(type: signup) issue signup confirmation tokens.
+        // The `email` OTP type is a different email sign-in flow in GoTrue.
+        type: OtpType.signup,
+        email: email.trim(),
+        token: token.trim(),
+      );
+    } catch (_) {
+      // GoTrue may consume a valid OTP even when the response is lost. A
+      // password sign-in safely recovers that confirmed session; unconfirmed
+      // accounts remain on the OTP screen because password sign-in is denied.
+      return client.auth.signInWithPassword(
+        email: email.trim(),
+        password: password,
+      );
+    }
   }
 
   Future<void> resendSignUpCode(String email) async {
@@ -106,6 +275,11 @@ class SupabaseAuthService {
   }
 
   Future<void> requestPasswordReset(String email) async {
+    if (kIsWeb) {
+      throw StateError(
+        'Open the Armoury Android app to reset an admin password.',
+      );
+    }
     final client = _api.client;
     if (client == null || !_api.isConfigured) {
       throw StateError('Supabase Auth is not configured for this build.');
@@ -113,44 +287,12 @@ class SupabaseAuthService {
     await client.auth.resetPasswordForEmail(email.trim());
   }
 
-  Future<void> completePasswordReset({
-    required String email,
-    required String token,
-    required String newPassword,
-  }) async {
-    final client = _api.client;
-    if (client == null || !_api.isConfigured) {
+  ArmouryPasswordRecovery createPasswordRecovery() {
+    final config = BackendConfiguration.current;
+    if (!_api.isConfigured || config == null || config.url != _api.baseUrl) {
       throw StateError('Supabase Auth is not configured for this build.');
     }
-
-    try {
-      final response = await client.auth.verifyOTP(
-        type: OtpType.recovery,
-        email: email.trim(),
-        token: token.trim(),
-      );
-      if (response.user == null || response.session == null) {
-        throw StateError('The reset code is invalid or has expired.');
-      }
-      await client.auth.updateUser(UserAttributes(password: newPassword));
-    } catch (_) {
-      // Recovery verification creates an authenticated session. Never leave
-      // that session behind if updating the password fails partway through.
-      await _clearRecoverySession(client);
-      rethrow;
-    }
-
-    await _clearRecoverySession(client);
-  }
-
-  Future<void> _clearRecoverySession(SupabaseClient client) async {
-    _api.clearIdentity();
-    _dao.setSyncActor(null);
-    try {
-      await client.auth.signOut();
-    } catch (_) {
-      // The password change is authoritative; local identity is already clear.
-    }
+    return ArmouryPasswordRecovery(NativeResetOnlyAuth(config));
   }
 
   Future<ArmouryAccount> _registerExisting({
@@ -161,7 +303,7 @@ class SupabaseAuthService {
     final platform = kIsWeb ? 'web' : defaultTargetPlatform.name;
     final deviceName = kIsWeb ? 'Armoury Web' : 'Armoury $platform device';
     _api.setIdentity(deviceId);
-    _dao.setSyncActor(accountKey);
+    _dao.setSyncActor(null);
     try {
       final profile = await _api.registerDevice(
         '',
@@ -169,18 +311,21 @@ class SupabaseAuthService {
         deviceName,
         platform,
       );
+      final role = profile['role']?.toString() ?? 'viewer';
       final result = ArmouryAccount(
         email: profile['email']?.toString() ?? email,
         accountKey: accountKey,
         status: profile['status']?.toString() ?? 'pending',
-        role: profile['role']?.toString() ?? 'viewer',
+        role: role,
+        needsAdminMfa: _needsAdminMfa(role),
       );
       _api.setIdentity(deviceId, canWrite: result.canEdit);
       await _dao.setSyncValue(
         'auth_profile_$accountKey',
         '${result.status}|${result.role}|${result.email}',
       );
-      if (result.status == 'active') {
+      if (result.canAccessInventory) {
+        _dao.setSyncActor(accountKey);
         await _dao.claimUnownedOperations(accountKey);
       }
       return result;
@@ -213,24 +358,33 @@ class SupabaseAuthService {
         'Connect to Armoury to check whether access is approved.',
       );
     }
-    _dao.setSyncActor(accountKey);
-    _api.setIdentity(
-      _api.deviceId ?? '',
-      canWrite: role == 'editor' || role == 'admin',
-    );
-    await _dao.claimUnownedOperations(accountKey);
-    return ArmouryAccount(
+    final account = ArmouryAccount(
       email: parts.length > 2 ? parts[2] : email,
       accountKey: accountKey,
       status: status,
       role: role,
       offline: true,
+      needsAdminMfa: _needsAdminMfa(role),
     );
+    _api.setIdentity(_api.deviceId ?? '', canWrite: account.canEdit);
+    if (account.canAccessInventory) {
+      _dao.setSyncActor(accountKey);
+      await _dao.claimUnownedOperations(accountKey);
+    }
+    return account;
+  }
+
+  void suspendLocalAccess() {
+    _api.clearIdentity();
+    _dao.setSyncActor(null);
   }
 
   Future<void> signOut() async {
-    _api.clearIdentity();
-    _dao.setSyncActor(null);
+    suspendLocalAccess();
     await _api.client?.auth.signOut();
   }
+}
+
+class EmailConfirmedNeedsSignInException implements Exception {
+  const EmailConfirmedNeedsSignInException();
 }

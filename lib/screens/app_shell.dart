@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -183,6 +183,13 @@ class _AppShellState extends ConsumerState<AppShell>
     final totalNavBarHeight = 52.0 + navBottomInset;
 
     final hasSeenTutorial = ref.watch(tutorialProvider);
+    ref.listen(armouryViewModelProvider, (previous, next) {
+      final message = next.value?.syncError;
+      if (message == null || message == previous?.value?.syncError) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(message)));
+    });
 
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: SystemUiOverlayStyle(

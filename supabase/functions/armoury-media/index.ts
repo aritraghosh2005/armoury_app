@@ -1,7 +1,8 @@
-import { createClient } from 'npm:@supabase/supabase-js@2';
+import { createClient } from 'npm:@supabase/supabase-js@2.119.2';
 
 const supabaseUrl = Deno.env.get('SUPABASE_URL')!;
 const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
+const publicKey = Deno.env.get('SUPABASE_PUBLISHABLE_KEY') ?? Deno.env.get('SUPABASE_ANON_KEY');
 const bucket = 'component-images';
 const maxBytes = 5 * 1024 * 1024;
 const corsHeaders = {
@@ -27,6 +28,32 @@ function objectPath(request: Request): string | null {
   return value;
 }
 
+async function readLimitedBody(request: Request): Promise<ArrayBuffer | null> {
+  const declared = Number(request.headers.get('Content-Length'));
+  if (declared > maxBytes || !request.body) return null;
+  const reader = request.body.getReader();
+  const buffer = new ArrayBuffer(maxBytes);
+  const bytes = new Uint8Array(buffer);
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (size + value.byteLength > maxBytes) {
+        await reader.cancel();
+        return null;
+      }
+      bytes.set(value, size);
+      size += value.byteLength;
+    }
+  } catch {
+    return null;
+  } finally {
+    reader.releaseLock();
+  }
+  return size === 0 ? null : buffer.slice(0, size);
+}
+
 Deno.serve(async (request) => {
   if (request.method === 'OPTIONS') return response(null, 204);
   if (request.method !== 'GET' && request.method !== 'PUT') {
@@ -34,14 +61,17 @@ Deno.serve(async (request) => {
   }
 
   const authorization = request.headers.get('Authorization');
-  const publishableKey = request.headers.get('apikey');
   const deviceId = request.headers.get('x-armoury-device-id');
   const path = objectPath(request);
-  if (!authorization || !publishableKey || !deviceId || !path) {
+  if (!publicKey || !serviceRoleKey || !supabaseUrl) return response('media_unavailable', 503);
+  if (!deviceId || !path) {
     return response('invalid_request', 400);
   }
 
-  const userClient = createClient(supabaseUrl, publishableKey, {
+  if (!authorization || !/^Bearer [^\s]+$/i.test(authorization)) {
+    return response('sign_in_required', 401);
+  }
+  const userClient = createClient(supabaseUrl, publicKey, {
     global: { headers: { Authorization: authorization } },
     auth: { autoRefreshToken: false, persistSession: false },
   });
@@ -52,6 +82,7 @@ Deno.serve(async (request) => {
   const { error: deviceError } = await userClient.rpc('armoury_authorize_media', {
     p_device_id: deviceId,
     p_write: request.method === 'PUT',
+    p_path: path,
   });
   if (deviceError) return response('media_access_denied', 403);
 
@@ -64,11 +95,9 @@ Deno.serve(async (request) => {
     if (!['image/jpeg', 'image/png', 'image/webp'].includes(contentType)) {
       return response('unsupported_media_type', 415);
     }
-    const bytes = await request.arrayBuffer();
-    if (bytes.byteLength === 0 || bytes.byteLength > maxBytes) {
-      return response('invalid_media_size', 413);
-    }
-    const { error } = await storage.upload(path, bytes, {
+    const body = await readLimitedBody(request);
+    if (!body) return response('invalid_media_size', 413);
+    const { error } = await storage.upload(path, body, {
       contentType,
       upsert: true,
     });
@@ -82,6 +111,7 @@ Deno.serve(async (request) => {
   if (error || !data) return response('media_not_found', 404);
   return response(data, 200, {
     'Content-Type': data.type || 'application/octet-stream',
-    'Cache-Control': 'private, max-age=300',
+    'Cache-Control': 'private, no-store',
+    'X-Content-Type-Options': 'nosniff',
   });
 });

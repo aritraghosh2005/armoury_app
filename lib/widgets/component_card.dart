@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/theme.dart';
@@ -11,6 +11,7 @@ import 'terminal_button.dart';
 class ComponentCard extends ConsumerWidget {
   final Component component;
   final ValueChanged<Component> onUpdate;
+  final ValueChanged<int> onAdjustQuantity;
   final ValueChanged<String> onDelete;
   final ValueChanged<Component>? onEdit;
 
@@ -18,6 +19,7 @@ class ComponentCard extends ConsumerWidget {
     super.key,
     required this.component,
     required this.onUpdate,
+    required this.onAdjustQuantity,
     required this.onDelete,
     this.onEdit,
   });
@@ -246,24 +248,14 @@ class ComponentCard extends ConsumerWidget {
                     label: '-',
                     compact: true,
                     onPressed: canEdit && component.qty > 0
-                        ? () {
-                            onUpdate(
-                              component.copyWith(qty: component.qty - 1),
-                            );
-                          }
+                        ? () => onAdjustQuantity(-1)
                         : null,
                   ),
                   const SizedBox(width: 4),
                   TerminalButton(
                     label: '+',
                     compact: true,
-                    onPressed: canEdit
-                        ? () {
-                            onUpdate(
-                              component.copyWith(qty: component.qty + 1),
-                            );
-                          }
-                        : null,
+                    onPressed: canEdit ? () => onAdjustQuantity(1) : null,
                   ),
                 ],
               ),

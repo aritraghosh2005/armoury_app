@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/sync/operation_id.dart';
 import '../app_providers.dart';
 import 'armoury_viewmodel.dart';
+import 'auth_viewmodel.dart';
 
 final archiveItemsProvider = FutureProvider<List<Map<String, dynamic>>>((ref) {
   return ref.watch(backendApiProvider).getArchive();
@@ -16,7 +17,14 @@ class ArchiveViewModel {
   final Ref _ref;
   ArchiveViewModel(this._ref);
 
+  void _requireInventoryWrite() {
+    if (!_ref.read(authViewModelProvider).canEdit) {
+      throw StateError('Archive changes require administrator access.');
+    }
+  }
+
   Future<void> restore(String id) async {
+    _requireInventoryWrite();
     final api = _ref.read(backendApiProvider);
     final result = await api.restoreArchived(id, newOperationId());
     if (result['component'] is Map) {
@@ -32,6 +40,7 @@ class ArchiveViewModel {
   }
 
   Future<void> permanentlyDelete(String id) async {
+    _requireInventoryWrite();
     await _ref.read(backendApiProvider).permanentlyDeleteArchived(id);
     _ref.invalidate(archiveItemsProvider);
   }

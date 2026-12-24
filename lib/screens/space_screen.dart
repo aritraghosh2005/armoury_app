@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/theme.dart';
@@ -46,18 +46,17 @@ class SpaceScreen extends ConsumerWidget {
                 return ComponentCard(
                   key: ValueKey('${item.id}_$isLight'),
                   component: item,
+                  onAdjustQuantity: (delta) =>
+                      vm.adjustQuantity(item.id, delta),
                   onUpdate: (updated) => vm.updateComponent(item.id, {
-                    'qty': updated.qty,
-                    'image': updated.image,
-                    'status': updated.status.name,
                     'namespace': updated.namespace.keyName,
                   }),
                   onDelete: vm.delete,
                   onEdit: (component) => NewComponentSheet.showEdit(
                     context,
                     component: component,
-                    onUpdate: (updated) =>
-                        vm.updateComponent(component.id, updated.toJson()),
+                    onUpdate: (changes) =>
+                        vm.updateComponent(component.id, changes),
                     onDelete: vm.delete,
                   ),
                 );

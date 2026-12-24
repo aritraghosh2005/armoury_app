@@ -2,9 +2,35 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:gotrue/gotrue.dart'
     show AuthApiException, AuthRetryableFetchException;
 import 'package:armoury_flutter/providers/viewmodels/auth_viewmodel.dart';
+import 'package:armoury_flutter/services/supabase_auth_service.dart';
 
 void main() {
   group('account role capabilities', () {
+    for (final role in ['admin', 'super_admin']) {
+      test('$role awaiting MFA cannot access inventory', () {
+        final account = ArmouryAccount(
+          email: 'owner@example.com',
+          accountKey: 'fixture-owner',
+          status: 'active',
+          role: role,
+          needsAdminMfa: true,
+        );
+        final state = AuthState(
+          email: account.email,
+          accountKey: account.accountKey,
+          status: account.status,
+          role: role,
+          needsAdminMfa: account.needsAdminMfa,
+        );
+        expect(account.isPrivilegedRole, isTrue);
+        expect(account.canAccessInventory, isFalse);
+        expect(account.canEdit, isFalse);
+        expect(state.isAuthenticated, isFalse);
+        expect(state.isAdmin, isFalse);
+        expect(state.isSuperAdmin, isFalse);
+      });
+    }
+
     test('email code confirmation alone does not grant inventory access', () {
       const state = AuthState(
         email: 'new@example.com',
@@ -61,13 +87,13 @@ void main() {
       expect(state.isAdmin, isFalse);
     });
 
-    test('editor can change inventory but cannot administer', () {
+    test('legacy editor cannot write or administer', () {
       const state = AuthState(
         email: 'edit@example.com',
         status: 'active',
         role: 'editor',
       );
-      expect(state.canEdit, isTrue);
+      expect(state.canEdit, isFalse);
       expect(state.isAdmin, isFalse);
     });
 
@@ -79,6 +105,26 @@ void main() {
       );
       expect(state.canEdit, isTrue);
       expect(state.isAdmin, isTrue);
+      expect(state.isSuperAdmin, isFalse);
+    });
+
+    test('super admin can write and manage admins, but not while disabled', () {
+      const active = AuthState(
+        email: 'owner@example.com',
+        status: 'active',
+        role: 'super_admin',
+      );
+      const disabled = AuthState(
+        email: 'owner@example.com',
+        status: 'disabled',
+        role: 'super_admin',
+      );
+      expect(active.canEdit, isTrue);
+      expect(active.isAdmin, isTrue);
+      expect(active.isSuperAdmin, isTrue);
+      expect(disabled.canEdit, isFalse);
+      expect(disabled.isAdmin, isFalse);
+      expect(disabled.isSuperAdmin, isFalse);
     });
   });
 

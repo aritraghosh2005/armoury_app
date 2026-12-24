@@ -1,207 +1,196 @@
-name: Production Build & Release
+name: Armoury validation and Android release
 
 on:
-  push:
-    branches:
-      - main
-    tags:
-      - 'v*'
   pull_request:
-    branches:
-      - main
+    branches: [main]
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
-      create_release:
-        description: 'Publish GitHub Release'
+      version_code:
+        description: New Android version code, higher than all distributed variants
         required: true
-        type: boolean
-        default: false
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+        type: string
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: armoury-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FLUTTER_VERSION: '3.50.1'
 
 jobs:
-  validate:
-    name: Code Analysis & Tests
+  project_pins:
+    name: Validate repository project pins
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      production: ${{ steps.pins.outputs.production }}
+      staging: ${{ steps.pins.outputs.staging }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read reviewed target references
+        id: pins
+        env:
+          ARMOURY_PRODUCTION_PROJECT_REF: ${{ vars.ARMOURY_PRODUCTION_PROJECT_REF }}
+          ARMOURY_STAGING_PROJECT_REF: ${{ vars.ARMOURY_STAGING_PROJECT_REF }}
+        shell: bash
+        run: bash deploy/check_supabase_target.sh pins
+
+  flutter:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      - name: Setup Java 17
-        uses: actions/setup-java@v4
+      - uses: actions/checkout@v4
         with:
-          distribution: 'temurin'
-          java-version: '17'
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
         with:
-          python-version: '3.13'
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter analyze
+      - run: flutter test
 
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2
+  database:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
         with:
-          channel: 'stable'
-          cache: true
-          cache-key: "flutter-:os:-:channel:-:version:-:arch:-:hash:"
-
-      - name: Cache Pub Dependencies
-        uses: actions/cache@v4
+          persist-credentials: false
+      - uses: actions/setup-node@v4
         with:
-          path: |
-            ~/.pub-cache
-          key: ${{ runner.os }}-pub-${{ hashFiles('**/pubspec.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-pub-
-
-      - name: Install Dependencies
-        run: flutter pub get
-
-      - name: Static Code Analysis
-        run: flutter analyze
-
-      - name: Run Tests
-        run: flutter test
-
-      - name: Check backend source and unit tests
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: '2.5.6'
+      - name: Test inventory validation and retries
+        run: python3 -m unittest discover -s tool
+      - name: Test deployment project preflight
         run: |
-          python -m compileall -q backend/app backend/tests
-          python -m unittest discover -s backend/tests -v
-
-      - name: Validate Docker Compose configurations
+          bash deploy/test_supabase_target.sh
+          bash deploy/test_android_release.sh
+      - name: Type-check Edge Functions
+        run: deno check --node-modules-dir=none --no-lock supabase/functions/armoury-media/index.ts supabase/functions/armoury-media-gc/index.ts supabase/functions/armoury-email-help/index.ts
+      - name: Start isolated Supabase and test migrations
         run: |
-          docker compose --env-file .env.example -f compose.yaml config --quiet
-          docker compose --env-file .env.example -f compose.yaml -f compose.dev.yaml config --quiet
-          docker compose --env-file .env.example -f compose.yaml -f compose.dev.yaml -f compose.test.yaml config --quiet
-
-      - name: Start backend integration stack
-        run: docker compose --env-file .env.example -f compose.yaml -f compose.dev.yaml -f compose.test.yaml up --build -d --wait --wait-timeout 120
-
-      - name: Run backend integration tests
+          npx --no-install supabase start
+          npx --no-install supabase db reset --local --no-seed
+          npx --no-install supabase test db
+      - name: Smoke-test local Auth, role enforcement and media
         env:
-          ARMOURY_TEST_API_URL: http://localhost:8000
-        run: python -m unittest discover -s backend/tests -v
-
-      - name: Stop backend integration stack
+          ARMOURY_EPHEMERAL_TEST: '1'
+        shell: bash
+        run: npx --no-install supabase status -o json | node supabase/tests/smoke-local.mjs
+      - name: Stop isolated Supabase
         if: always()
-        run: docker compose --env-file .env.example -f compose.yaml -f compose.dev.yaml -f compose.test.yaml down -v --remove-orphans
+        run: npx --no-install supabase stop --no-backup
 
-  build-android:
-    name: Build Android APKs & AAB
-    needs: validate
+  android:
+    name: Build signed production APK and app bundle
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: [flutter, database, project_pins]
+    environment: production
     runs-on: ubuntu-latest
     env:
-      SUPABASE_URL: ${{ secrets.SUPABASE_URL || 'https://iilbtnmzdmlftowsybsi.supabase.co' }}
-      SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY || 'sb_publishable_Ar82gZ60Y_1MCmIz7XpbdQ_tdZ1o-yX' }}
+      SUPABASE_PROJECT_REF: ${{ vars.SUPABASE_PROJECT_REF }}
+      SUPABASE_URL: ${{ vars.SUPABASE_URL }}
+      SUPABASE_PUBLISHABLE_KEY: ${{ vars.SUPABASE_PUBLISHABLE_KEY }}
+      ARMOURY_PRODUCTION_PROJECT_REF: ${{ needs.project_pins.outputs.production }}
+      ARMOURY_STAGING_PROJECT_REF: ${{ needs.project_pins.outputs.staging }}
+      ANDROID_EXPECTED_APPLICATION_ID: ${{ vars.ANDROID_EXPECTED_APPLICATION_ID }}
+      ANDROID_MAX_DISTRIBUTED_VERSION_CODE: ${{ vars.ANDROID_MAX_DISTRIBUTED_VERSION_CODE }}
+      ANDROID_RELEASE_VERSION_CODE: ${{ inputs.version_code }}
+      ARMOURY_SIGNED_RELEASE: 'true'
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      - name: Setup Java 17
-        uses: actions/setup-java@v4
+      - uses: actions/checkout@v4
         with:
-          distribution: 'temurin'
-          java-version: '17'
-
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          channel: 'stable'
-          cache: true
-          cache-key: "flutter-:os:-:channel:-:version:-:arch:-:hash:"
-
-      - name: Cache Gradle Caches
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
-          restore-keys: |
-            ${{ runner.os }}-gradle-
-
-      - name: Install Dependencies
-        run: flutter pub get
-
-      - name: Verify Supabase configuration for distributable builds
-        if: github.event_name != 'pull_request'
+          persist-credentials: false
+      - name: Verify the production package target and version
         run: |
-          if [ -z "$SUPABASE_URL" ]; then
-            echo "Configure the SUPABASE_URL repository secret before building distributable APKs."
-            exit 1
-          fi
-          if [ -z "$SUPABASE_PUBLISHABLE_KEY" ]; then
-            echo "Configure SUPABASE_PUBLISHABLE_KEY with the project's public publishable key before building distributable APKs."
-            exit 1
-          fi
-          case "$SUPABASE_URL" in
-            https://*) ;;
-            *) echo "SUPABASE_URL must use HTTPS for distributable builds."; exit 1 ;;
-          esac
-
-      - name: Configure Keystore (Optional Secrets)
-        id: keystore
+          bash deploy/check_supabase_target.sh android production
+          bash deploy/check_android_release.sh config
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+      - run: flutter pub get --enforce-lockfile
+      - name: Configure release signing
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          SIGNING_SHA256: ${{ vars.ANDROID_SIGNING_SHA256 }}
+        shell: bash
         run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "Keystore detected in secrets. Decoding..."
-            echo "$KEYSTORE_BASE64" | base64 --decode > android/app/release.keystore
-            echo "storeFile=release.keystore" >> android/key.properties
-            echo "storePassword=$KEYSTORE_PASSWORD" >> android/key.properties
-            echo "keyAlias=$KEY_ALIAS" >> android/key.properties
-            echo "keyPassword=$KEY_PASSWORD" >> android/key.properties
-            echo "has_keystore=true" >> $GITHUB_OUTPUT
-          else
-            echo "No keystore secrets found. Building release with default signature."
-            echo "has_keystore=false" >> $GITHUB_OUTPUT
-          fi
+          [[ "$SUPABASE_PROJECT_REF" =~ ^[a-z0-9]{20}$ ]]
+          [[ "${SUPABASE_URL%/}" == "https://$SUPABASE_PROJECT_REF.supabase.co" ]]
+          [[ "$SUPABASE_PUBLISHABLE_KEY" =~ ^sb_publishable_[a-zA-Z0-9_-]+$ ]]
+          [[ "$SIGNING_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]
+          for var in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            [[ -n "${!var}" ]] || { echo "Missing required signing setting: $var"; exit 1; }
+          done
+          umask 077
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > android/app/release.keystore
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
 
-      - name: Build Universal Release APK
-        run: flutter build apk --release --dart-define=SUPABASE_URL="$SUPABASE_URL" --dart-define=SUPABASE_PUBLISHABLE_KEY="$SUPABASE_PUBLISHABLE_KEY"
+          def escape(value):
+              if '\n' in value or '\r' in value:
+                  raise ValueError('Signing properties must be single-line')
+              return ''.join('\\' + ch if ch in '\\ :=#!' else ch for ch in value)
 
-      - name: Build Split-per-ABI Release APKs
-        run: flutter build apk --release --split-per-abi --dart-define=SUPABASE_URL="$SUPABASE_URL" --dart-define=SUPABASE_PUBLISHABLE_KEY="$SUPABASE_PUBLISHABLE_KEY"
-
-      - name: Build Google Play App Bundle (AAB)
-        run: flutter build appbundle --release --dart-define=SUPABASE_URL="$SUPABASE_URL" --dart-define=SUPABASE_PUBLISHABLE_KEY="$SUPABASE_PUBLISHABLE_KEY"
-
-      - name: Prepare Artifact Directory
-        run: |
-          mkdir -p build/dist
-          cp build/app/outputs/flutter-apk/app-release.apk build/dist/Armoury-universal-release.apk
-          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk build/dist/Armoury-arm64-v8a-release.apk || true
-          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk build/dist/Armoury-armeabi-v7a-release.apk || true
-          cp build/app/outputs/flutter-apk/app-x86_64-release.apk build/dist/Armoury-x86_64-release.apk || true
-          cp build/app/outputs/bundle/release/app-release.aab build/dist/Armoury-release.aab
-
-      - name: Upload Android Build Artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: armoury-android-release
-          path: build/dist/*
-          retention-days: 30
-
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.create_release == 'true'
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            build/dist/Armoury-universal-release.apk
-            build/dist/Armoury-arm64-v8a-release.apk
-            build/dist/Armoury-armeabi-v7a-release.apk
-            build/dist/Armoury-x86_64-release.apk
-            build/dist/Armoury-release.aab
-          generate_release_notes: true
-          draft: false
-          prerelease: false
+          settings = {
+              'storeFile': 'release.keystore',
+              'storePassword': os.environ['KEYSTORE_PASSWORD'],
+              'keyAlias': os.environ['KEY_ALIAS'],
+              'keyPassword': os.environ['KEY_PASSWORD'],
+          }
+          Path('android/key.properties').write_text(
+              ''.join(key + '=' + escape(value) + '\n' for key, value in settings.items()),
+              encoding='utf-8',
+          )
+          PY
+      - name: Build and verify release artifacts
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SIGNING_SHA256: ${{ vars.ANDROID_SIGNING_SHA256 }}
+        run: |
+          define=(--dart-define="SUPABASE_URL=$SUPABASE_URL" --dart-define="SUPABASE_PUBLISHABLE_KEY=$SUPABASE_PUBLISHABLE_KEY")
+          flutter build apk --release --build-number="$ANDROID_RELEASE_VERSION_CODE" "${define[@]}"
+          flutter build appbundle --release --build-number="$ANDROID_RELEASE_VERSION_CODE" "${define[@]}"
+          mkdir -p build/dist
+          cp build/app/outputs/flutter-apk/app-release.apk build/dist/Armoury-release.apk
+          cp build/app/outputs/bundle/release/app-release.aab build/dist/Armoury-release.aab
+          apksigner=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1)
+          sdk_tools=$(dirname "$apksigner")
+          "$sdk_tools/aapt2" dump badging build/dist/Armoury-release.apk > "$RUNNER_TEMP/armoury-apk-badging.txt"
+          bash deploy/check_android_release.sh apk "$RUNNER_TEMP/armoury-apk-badging.txt"
+          cert=$("$apksigner" verify --print-certs build/dist/Armoury-release.apk)
+          actual=$(printf '%s\n' "$cert" | sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([0-9a-fA-F]+)$/\1/p')
+          [[ $actual =~ ^[0-9a-fA-F]{64}$ && "${actual,,}" = "${SIGNING_SHA256,,}" ]]
+          java deploy/VerifyAndroidBundleSigner.java build/dist/Armoury-release.aab
+          zipalign="$(dirname "$apksigner")/zipalign"
+          "$zipalign" -c -P 16 4 build/dist/Armoury-release.apk
+          python3 deploy/verify_android_payload.py build/dist/Armoury-release.apk build/dist/Armoury-release.aab
+          (cd build/dist && sha256sum Armoury-release.apk Armoury-release.aab > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: armoury-signed-android
+          path: build/dist/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Remove release signing material
+        if: always()
+        run: rm -f android/key.properties android/app/release.keystore

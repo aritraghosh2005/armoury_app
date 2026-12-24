@@ -1,10 +1,12 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
 import '../core/theme.dart';
 import '../providers/backup_provider.dart';
 import '../providers/theme_provider.dart';
 import '../providers/viewmodels/armoury_viewmodel.dart';
+import '../providers/viewmodels/auth_viewmodel.dart';
 import 'pixel_theme_transition.dart';
 import 'terminal_button.dart';
 
@@ -54,7 +56,8 @@ class _SettingsSheetState extends ConsumerState<SettingsSheet> {
           _isSuccess = false;
           _isError = false;
         } else if (result.success) {
-          _statusMessage = '✓ EXPORT COMPLETE\nSaved to: ${result.savedPath}\nSize: ${result.sizeFormatted} (${result.componentCount} components)';
+          _statusMessage =
+              '✓ EXPORT COMPLETE\nSaved to: ${result.savedPath}\nSize: ${result.sizeFormatted} (${result.componentCount} components)';
           _isSuccess = true;
           _isError = false;
           HapticFeedback.heavyImpact();
@@ -75,6 +78,7 @@ class _SettingsSheetState extends ConsumerState<SettingsSheet> {
   }
 
   Future<void> _handleImport() async {
+    if (!ref.read(authViewModelProvider).canEdit) return;
     // Show confirmation dialog before initiating file navigation
     final confirmed = await showDialog<bool>(
       context: context,
@@ -83,7 +87,11 @@ class _SettingsSheetState extends ConsumerState<SettingsSheet> {
         shape: const RoundedRectangleBorder(borderRadius: BorderRadius.zero),
         title: Row(
           children: [
-            const Icon(Icons.warning_amber_rounded, size: 20, color: Color(0xFFF59E0B)),
+            const Icon(
+              Icons.warning_amber_rounded,
+              size: 20,
+              color: Color(0xFFF59E0B),
+            ),
             const SizedBox(width: 8),
             Text(
               'CONFIRM IMPORT',
@@ -92,7 +100,7 @@ class _SettingsSheetState extends ConsumerState<SettingsSheet> {
           ],
         ),
         content: Text(
-          'Restoring from a backup will replace current inventory items and local images with the contents of the archive.\n\nProceed to navigate storage and select your .zip backup?',
+          'Importing a backup adds only missing items and their photos. Existing rows, archived items and pending edits are not replaced.\n\nProceed to navigate storage and select your .zip backup?',
           style: AppTypography.body(color: AppColors.dim),
         ),
         actions: [
@@ -124,7 +132,7 @@ class _SettingsSheetState extends ConsumerState<SettingsSheet> {
 
     try {
       final service = ref.read(backupServiceProvider);
-      final result = await service.importBackupWithPicker(overwrite: true);
+      final result = await service.importBackupWithPicker();
 
       if (!mounted) return;
       setState(() {
@@ -135,7 +143,8 @@ class _SettingsSheetState extends ConsumerState<SettingsSheet> {
           _isError = false;
         } else if (result.success) {
           ref.invalidate(armouryViewModelProvider);
-          _statusMessage = '✓ RESTORE SUCCESSFUL\nImported ${result.restoredCount} components from ${result.fileName}.';
+          _statusMessage =
+              '✓ RESTORE SUCCESSFUL\nImported ${result.restoredCount} components from ${result.fileName}.';
           _isSuccess = true;
           _isError = false;
           HapticFeedback.heavyImpact();
@@ -158,18 +167,25 @@ class _SettingsSheetState extends ConsumerState<SettingsSheet> {
   @override
   Widget build(BuildContext context) {
     final isLight = ref.watch(themeProvider);
+    final canImport = ref.watch(authViewModelProvider).canEdit;
     final totalUnits = ref.watch(
       armouryViewModelProvider.select((state) => state.value?.totalUnits ?? 0),
     );
     final entryCount = ref.watch(
-      armouryViewModelProvider.select((state) => state.value?.items.length ?? 0),
+      armouryViewModelProvider.select(
+        (state) => state.value?.items.length ?? 0,
+      ),
     );
 
     final keyboardInset = MediaQuery.of(context).viewInsets.bottom;
     final systemBottom = MediaQuery.of(context).viewPadding.bottom;
     final isButtonNav = systemBottom > 24.0;
-    final navInset = isButtonNav ? systemBottom : (systemBottom > 0 ? systemBottom : 10.0);
-    final bottomInset = keyboardInset > 0 ? keyboardInset + 8.0 : navInset + 10.0;
+    final navInset = isButtonNav
+        ? systemBottom
+        : (systemBottom > 0 ? systemBottom : 10.0);
+    final bottomInset = keyboardInset > 0
+        ? keyboardInset + 8.0
+        : navInset + 10.0;
 
     return ClipRRect(
       borderRadius: const BorderRadius.vertical(top: Radius.circular(12)),
@@ -197,13 +213,17 @@ class _SettingsSheetState extends ConsumerState<SettingsSheet> {
                 ),
           border: Border(
             top: BorderSide(
-              color: isLight ? const Color(0xFFCBD5E1) : const Color(0x60FFFFFF),
+              color: isLight
+                  ? const Color(0xFFCBD5E1)
+                  : const Color(0x60FFFFFF),
               width: 1.0,
             ),
           ),
           boxShadow: [
             BoxShadow(
-              color: isLight ? const Color(0x20000000) : const Color(0xDD000000),
+              color: isLight
+                  ? const Color(0x20000000)
+                  : const Color(0xDD000000),
               blurRadius: 36,
               offset: const Offset(0, -8),
             ),
@@ -228,7 +248,9 @@ class _SettingsSheetState extends ConsumerState<SettingsSheet> {
                 width: 38,
                 height: 4,
                 decoration: BoxDecoration(
-                  color: isLight ? const Color(0xFF94A3B8) : const Color(0xFF334155),
+                  color: isLight
+                      ? const Color(0xFF94A3B8)
+                      : const Color(0xFF334155),
                   borderRadius: BorderRadius.circular(2),
                 ),
               ),
@@ -256,7 +278,10 @@ class _SettingsSheetState extends ConsumerState<SettingsSheet> {
                 GestureDetector(
                   onTap: () => Navigator.of(context).pop(),
                   child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 2,
+                    ),
                     decoration: BoxDecoration(
                       border: Border.all(color: AppColors.borderSubtle),
                     ),
@@ -289,14 +314,18 @@ class _SettingsSheetState extends ConsumerState<SettingsSheet> {
                           color: _isError
                               ? AppColors.purgeBg
                               : (_isSuccess
-                                  ? (isLight ? const Color(0xFFE2E8F0) : const Color(0x22FFFFFF))
-                                  : AppColors.cardBgElevated),
+                                    ? (isLight
+                                          ? const Color(0xFFE2E8F0)
+                                          : const Color(0x22FFFFFF))
+                                    : AppColors.cardBgElevated),
                           border: Border.all(
                             color: _isError
                                 ? AppColors.purgeBorder
                                 : (_isSuccess
-                                    ? (isLight ? const Color(0xFF0F172A) : const Color(0xFFFFFFFF))
-                                    : AppColors.borderSubtle),
+                                      ? (isLight
+                                            ? const Color(0xFF0F172A)
+                                            : const Color(0xFFFFFFFF))
+                                      : AppColors.borderSubtle),
                           ),
                         ),
                         child: Row(
@@ -308,7 +337,9 @@ class _SettingsSheetState extends ConsumerState<SettingsSheet> {
                                 height: 14,
                                 child: CircularProgressIndicator(
                                   strokeWidth: 2,
-                                  valueColor: AlwaysStoppedAnimation<Color>(AppColors.fg),
+                                  valueColor: AlwaysStoppedAnimation<Color>(
+                                    AppColors.fg,
+                                  ),
                                 ),
                               ),
                               const SizedBox(width: 10),
@@ -318,7 +349,9 @@ class _SettingsSheetState extends ConsumerState<SettingsSheet> {
                                 _statusMessage!,
                                 style: AppTypography.mono(
                                   fontSize: 11,
-                                  fontWeight: _isSuccess ? FontWeight.bold : FontWeight.normal,
+                                  fontWeight: _isSuccess
+                                      ? FontWeight.bold
+                                      : FontWeight.normal,
                                   color: _isError
                                       ? AppColors.purgeRed
                                       : AppColors.fg,
@@ -345,7 +378,9 @@ class _SettingsSheetState extends ConsumerState<SettingsSheet> {
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Text(
-                                    isLight ? 'HIGH CONTRAST LIGHT' : 'DARK OLED MATRIX',
+                                    isLight
+                                        ? 'HIGH CONTRAST LIGHT'
+                                        : 'DARK OLED MATRIX',
                                     style: AppTypography.mono(
                                       fontSize: 12,
                                       fontWeight: FontWeight.bold,
@@ -354,14 +389,20 @@ class _SettingsSheetState extends ConsumerState<SettingsSheet> {
                                   ),
                                   const SizedBox(height: 2),
                                   Text(
-                                    isLight ? 'Daylight tactical terminal' : 'Low-light stealth matrix',
-                                    style: AppTypography.caption(color: AppColors.dim),
+                                    isLight
+                                        ? 'Daylight tactical terminal'
+                                        : 'Low-light stealth matrix',
+                                    style: AppTypography.caption(
+                                      color: AppColors.dim,
+                                    ),
                                   ),
                                 ],
                               ),
                               Builder(
                                 builder: (btnCtx) => TerminalButton(
-                                  label: isLight ? 'SWITCH TO DARK [☾]' : 'SWITCH TO LIGHT [☼]',
+                                  label: isLight
+                                      ? 'SWITCH TO DARK [☾]'
+                                      : 'SWITCH TO LIGHT [☼]',
                                   compact: true,
                                   variant: TerminalButtonVariant.secondary,
                                   onPressed: () {
@@ -405,7 +446,10 @@ class _SettingsSheetState extends ConsumerState<SettingsSheet> {
                               children: [
                                 Row(
                                   children: [
-                                    const Icon(Icons.file_upload_outlined, size: 16),
+                                    const Icon(
+                                      Icons.file_upload_outlined,
+                                      size: 16,
+                                    ),
                                     const SizedBox(width: 8),
                                     Text(
                                       'EXPORT REPOSITORY (.ZIP)',
@@ -420,13 +464,19 @@ class _SettingsSheetState extends ConsumerState<SettingsSheet> {
                                 const SizedBox(height: 6),
                                 Text(
                                   'Bundles database and local images into a .zip. You can navigate the folder tree to choose the exact location and name to save.',
-                                  style: AppTypography.caption(color: AppColors.dim),
+                                  style: AppTypography.caption(
+                                    color: AppColors.dim,
+                                  ),
                                 ),
                                 const SizedBox(height: 10),
                                 TerminalButton(
-                                  label: _isExporting ? 'PACKAGING & NAVIGATING...' : 'EXPORT TO LOCATION >>',
+                                  label: _isExporting
+                                      ? 'PACKAGING & NAVIGATING...'
+                                      : 'EXPORT TO LOCATION >>',
                                   variant: TerminalButtonVariant.primary,
-                                  onPressed: (_isExporting || _isImporting) ? null : _handleExport,
+                                  onPressed: (_isExporting || _isImporting)
+                                      ? null
+                                      : _handleExport,
                                 ),
                               ],
                             ),
@@ -445,7 +495,10 @@ class _SettingsSheetState extends ConsumerState<SettingsSheet> {
                               children: [
                                 Row(
                                   children: [
-                                    const Icon(Icons.file_download_outlined, size: 16),
+                                    const Icon(
+                                      Icons.file_download_outlined,
+                                      size: 16,
+                                    ),
                                     const SizedBox(width: 8),
                                     Text(
                                       'IMPORT REPOSITORY (.ZIP)',
@@ -459,14 +512,25 @@ class _SettingsSheetState extends ConsumerState<SettingsSheet> {
                                 ),
                                 const SizedBox(height: 6),
                                 Text(
-                                  'Opens the folder tree to select an existing .zip backup from your device to restore components and hardware photos.',
-                                  style: AppTypography.caption(color: AppColors.dim),
+                                  canImport
+                                      ? 'Select a backup ZIP to add missing components and photos.'
+                                      : 'Only admins can import inventory backups.',
+                                  style: AppTypography.caption(
+                                    color: AppColors.dim,
+                                  ),
                                 ),
                                 const SizedBox(height: 10),
                                 TerminalButton(
-                                  label: _isImporting ? 'OPENING FILE TREE...' : 'SELECT .ZIP TO IMPORT >>',
+                                  label: _isImporting
+                                      ? 'OPENING FILE TREE...'
+                                      : 'SELECT .ZIP TO IMPORT >>',
                                   variant: TerminalButtonVariant.secondary,
-                                  onPressed: (_isExporting || _isImporting) ? null : _handleImport,
+                                  onPressed:
+                                      (_isExporting ||
+                                          _isImporting ||
+                                          !canImport)
+                                      ? null
+                                      : _handleImport,
                                 ),
                               ],
                             ),
@@ -488,7 +552,9 @@ class _SettingsSheetState extends ConsumerState<SettingsSheet> {
                             children: [
                               Text(
                                 'TOTAL REPOSITORY ENTRIES:',
-                                style: AppTypography.caption(color: AppColors.dim),
+                                style: AppTypography.caption(
+                                  color: AppColors.dim,
+                                ),
                               ),
                               Text(
                                 '$entryCount',
@@ -506,7 +572,9 @@ class _SettingsSheetState extends ConsumerState<SettingsSheet> {
                             children: [
                               Text(
                                 'TOTAL PHYSICAL UNITS:',
-                                style: AppTypography.caption(color: AppColors.dim),
+                                style: AppTypography.caption(
+                                  color: AppColors.dim,
+                                ),
                               ),
                               Text(
                                 '$totalUnits',
@@ -524,7 +592,9 @@ class _SettingsSheetState extends ConsumerState<SettingsSheet> {
                             children: [
                               Text(
                                 'STORAGE ENGINE:',
-                                style: AppTypography.caption(color: AppColors.dim),
+                                style: AppTypography.caption(
+                                  color: AppColors.dim,
+                                ),
                               ),
                               Text(
                                 'SQLite 3 (Encrypted Local DB)',

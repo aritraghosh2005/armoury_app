@@ -6,6 +6,7 @@ import 'package:sqflite/sqflite.dart';
 
 import '../../models/component.dart';
 import '../sync/operation_id.dart';
+import '../sync/pending_component_overlay.dart';
 
 class ComponentDao {
   final Future<Database> Function() _database;
@@ -80,7 +81,7 @@ class ComponentDao {
       'sync_state',
       columns: ['value'],
       where: 'key = ?',
-      whereArgs: ['device_id'],
+      whereArgs: [key],
       limit: 1,
     );
     return stored.first['value']!.toString();
@@ -263,6 +264,37 @@ class ComponentDao {
     return await getById(id) ?? exists;
   }
 
+  Future<Component?> adjustQuantity(String id, int delta) async {
+    if (!isStockTap(delta)) {
+      throw ArgumentError.value(delta, 'delta', 'Expected one stock tap');
+    }
+    final actor = _syncActorKey;
+    if (actor == null || actor.isEmpty) {
+      throw StateError('Sign in before changing shared stock.');
+    }
+    final db = await _database();
+    return db.transaction((txn) async {
+      final rows = await txn.query(
+        'components',
+        where: 'id = ?',
+        whereArgs: [id],
+        limit: 1,
+      );
+      if (rows.isEmpty) return null;
+      final next = quantityAfterTap(rows.single['qty'], delta);
+      if (next == null) return _toComponent(rows.single);
+      final changes = <String, Object?>{
+        'qty': next,
+        'updated': DateTime.now().toUtc().toIso8601String(),
+      };
+      await txn.update('components', changes, where: 'id = ?', whereArgs: [id]);
+      await _enqueue(txn, id, adjustQuantityOperation, {
+        'delta': delta,
+      }, actorKey: actor);
+      return _toComponent({...rows.single, ...changes});
+    });
+  }
+
   Future<bool> delete(String id) async {
     final db = await _database();
     return db.transaction((txn) async {
@@ -335,44 +367,41 @@ class ComponentDao {
           await _enqueue(txn, id, 'delete', const {}, actorKey: actorKey);
         }
       }
-      await txn.insert('sync_state', {
-        'key': markerKey,
-        'value': '1',
-      });
+      await txn.insert('sync_state', {'key': markerKey, 'value': '1'});
     });
   }
 
-  static Future<void> enqueueRestoredState(
-    DatabaseExecutor txn, {
-    required List<Map<String, Object?>> previousRows,
-    required List<Map<String, dynamic>> restoredRows,
-    required bool overwrite,
-    String? actorKey,
+  /// Imports a missing backup row without replacing local rows, resetting
+  /// a queue, or resurrecting an ID that the device already knows was removed.
+  static Future<bool> importMissingBackupComponent(
+    Transaction txn,
+    Map<String, dynamic> raw, {
+    required String actorKey,
+    required Future<String?> Function(String?) importPhoto,
   }) async {
-    if (overwrite) await txn.delete('sync_operations');
-    final restoredIds = restoredRows
-        .map((row) => row['id']?.toString() ?? '')
-        .where((id) => id.isNotEmpty)
-        .toSet();
-    if (overwrite) {
-      for (final row in previousRows) {
-        final id = row['id']?.toString() ?? '';
-        if (id.isNotEmpty && !restoredIds.contains(id)) {
-          await _enqueue(txn, id, 'delete', const {}, actorKey: actorKey);
-        }
-      }
+    final id = raw['id'] as String;
+    for (final (table, key) in [
+      ('components', 'id'),
+      ('sync_tombstones', 'component_id'),
+      ('sync_operations', 'component_id'),
+      ('sync_rejected_operations', 'component_id'),
+    ]) {
+      final existing = await txn.query(
+        table,
+        columns: [key],
+        where: '$key = ?',
+        whereArgs: [id],
+        limit: 1,
+      );
+      if (existing.isNotEmpty) return false;
     }
-    for (final row in restoredRows) {
-      final component = _toComponent(Map<String, Object?>.from(row)).toJson();
-      if (component['id']?.toString().isNotEmpty != true) continue;
-      await _enqueue(txn, component['id'].toString(), 'restore', {
-        'component': component,
-      }, actorKey: actorKey);
-    }
-    await txn.insert('sync_state', {
-      'key': 'legacy_components_queued',
-      'value': '1',
-    }, conflictAlgorithm: ConflictAlgorithm.replace);
+    final component = _toComponent(raw).toJson();
+    component['image'] = await importPhoto(component['image'] as String?);
+    await txn.insert('components', _componentRow(component));
+    await _enqueue(txn, id, 'create', {
+      'component': component,
+    }, actorKey: actorKey);
+    return true;
   }
 
   Future<List<Map<String, Object?>>> getPendingSyncOperations() async =>
@@ -403,6 +432,148 @@ class ComponentDao {
     );
   }
 
+  /// Moves a terminally rejected edit out of the retry queue without losing
+  /// its account, intended changes, or local photo path.
+  Future<void> preserveRejectedSyncOperation(
+    String operationId,
+    String reason,
+  ) async {
+    final db = await _database();
+    await db.transaction((txn) async {
+      const where = 'operation_id = ?';
+      await _preserveRejectedOperations(txn, where, [operationId], reason);
+      await txn.delete(
+        'sync_operations',
+        where: where,
+        whereArgs: [operationId],
+      );
+    });
+  }
+
+  static const _offlineDraftRefresh = 'write_access_removed_pending_refresh';
+  static const _offlineDraftPreserved = 'write_access_removed';
+  static const _quantityDraftRefresh = 'quantity_conflict_pending_refresh';
+  static const _quantityDraftPreserved = 'quantity_conflict';
+
+  Future<bool> hasPendingDraftsFor(String actorKey) async =>
+      (await (await _database()).query(
+        'sync_operations',
+        columns: ['operation_id'],
+        where: 'actor_key = ?',
+        whereArgs: [actorKey],
+        limit: 1,
+      )).isNotEmpty;
+
+  Future<void> preserveReadOnlyDrafts(String actorKey) async {
+    final db = await _database();
+    await db.transaction((txn) async {
+      const where = 'actor_key = ?';
+      await _preserveRejectedOperations(txn, where, [
+        actorKey,
+      ], _offlineDraftRefresh);
+      await txn.delete('sync_operations', where: where, whereArgs: [actorKey]);
+    });
+  }
+
+  Future<List<String>> readOnlyDraftsAwaitingRefresh(String actorKey) async {
+    final rows = await (await _database()).rawQuery(
+      '''
+      SELECT DISTINCT rejected.component_id
+        FROM sync_rejected_operations rejected
+       WHERE rejected.actor_key = ? AND rejected.reason IN (?, ?)
+         AND NOT EXISTS (
+           SELECT 1 FROM sync_operations pending
+            WHERE pending.component_id = rejected.component_id
+         )
+       ORDER BY rejected.component_id LIMIT 20
+      ''',
+      [actorKey, _offlineDraftRefresh, _quantityDraftRefresh],
+    );
+    return rows.map((row) => row['component_id']! as String).toList();
+  }
+
+  Future<void> _finishReadOnlyRefresh(
+    Transaction txn,
+    String actorKey,
+    String id,
+  ) async {
+    await txn.rawUpdate(
+      '''
+      UPDATE sync_rejected_operations
+         SET reason = CASE WHEN reason = ? THEN ? ELSE ? END
+       WHERE actor_key = ? AND component_id = ? AND reason IN (?, ?)
+      ''',
+      [
+        _offlineDraftRefresh,
+        _offlineDraftPreserved,
+        _quantityDraftPreserved,
+        actorKey,
+        id,
+        _offlineDraftRefresh,
+        _quantityDraftRefresh,
+      ],
+    );
+  }
+
+  Future<bool> hasRejectedSyncOperations() async {
+    final actor = _syncActorKey;
+    if (actor == null || actor.isEmpty) return false;
+    final rows = await (await _database()).query(
+      'sync_rejected_operations',
+      columns: ['operation_id'],
+      where: 'actor_key = ?',
+      whereArgs: [actor],
+      limit: 1,
+    );
+    return rows.isNotEmpty;
+  }
+
+  static Future<void> _preserveRejectedOperations(
+    DatabaseExecutor txn,
+    String where,
+    List<Object?> args,
+    String reason,
+  ) => txn.execute(
+    '''
+    INSERT OR IGNORE INTO sync_rejected_operations (
+      operation_id, component_id, kind, payload, created_at, actor_key, reason
+    )
+    SELECT operation_id, component_id, kind, payload, created_at, actor_key, ?
+      FROM sync_operations WHERE $where
+  ''',
+    [reason, ...args],
+  );
+
+  static Future<bool> _rejectedOperationKeepsPhoto(
+    DatabaseExecutor txn,
+    String componentId,
+    String path,
+  ) async {
+    final rejected = await txn.query(
+      'sync_rejected_operations',
+      columns: ['payload'],
+      where: 'component_id = ?',
+      whereArgs: [componentId],
+    );
+    for (final row in rejected) {
+      try {
+        final payload = jsonDecode(row['payload'] as String);
+        if (payload is! Map) return true;
+        if (payload['local_image_path'] == path ||
+            (payload['changes'] is Map &&
+                payload['changes']['image'] == path) ||
+            (payload['component'] is Map &&
+                payload['component']['image'] == path)) {
+          return true;
+        }
+      } on Exception {
+        // A malformed draft is not permission to erase its only photo copy.
+        return true;
+      }
+    }
+    return false;
+  }
+
   Future<int> getSyncCursor() async {
     final rows = await (await _database()).query(
       'sync_state',
@@ -419,12 +590,83 @@ class ComponentDao {
   Future<void> applyServerChange(
     Map<String, dynamic> change, {
     String? preservedLocalImage,
+    String? acknowledgedOperationId,
+  }) => _applyServerChange(
+    change,
+    preservedLocalImage: preservedLocalImage,
+    acknowledgedOperationId: acknowledgedOperationId,
+  );
+
+  Future<int?> getAppliedRevision(String id) async {
+    final rows = await (await _database()).query(
+      'sync_versions',
+      columns: ['revision'],
+      where: 'component_id = ?',
+      whereArgs: [id],
+      limit: 1,
+    );
+    return rows.isEmpty ? null : rows.single['revision'] as int;
+  }
+
+  Future<void> acknowledgeStockTap(
+    Map<String, dynamic> change,
+    String operationId,
+  ) => _applyServerChange(
+    change,
+    acknowledgedOperationId: operationId,
+    refreshAcknowledgedStockTap: true,
+  );
+
+  Future<void> reconcileReadOnlyDraft(
+    Map<String, dynamic> change,
+    String actorKey,
+  ) => _applyServerChange(change, reconcileReadOnlyActor: actorKey);
+
+  Future<void> _applyServerChange(
+    Map<String, dynamic> change, {
+    String? preservedLocalImage,
+    String? acknowledgedOperationId,
+    String? reconcileReadOnlyActor,
+    bool refreshAcknowledgedStockTap = false,
   }) async {
     final db = await _database();
     final id = change['id']?.toString() ?? '';
     final revision = (change['revision'] as num?)?.toInt() ?? 0;
     if (id.isEmpty) return;
     await db.transaction((txn) async {
+      if (reconcileReadOnlyActor != null) {
+        final draft = await txn.query(
+          'sync_rejected_operations',
+          columns: ['operation_id'],
+          where: 'actor_key = ? AND component_id = ? AND reason IN (?, ?)',
+          whereArgs: [
+            reconcileReadOnlyActor,
+            id,
+            _offlineDraftRefresh,
+            _quantityDraftRefresh,
+          ],
+          limit: 1,
+        );
+        if (draft.isEmpty) return;
+        // Do not replace a projection with an unrelated account's draft.
+        final pending = await txn.query(
+          'sync_operations',
+          columns: ['operation_id'],
+          where: 'component_id = ?',
+          whereArgs: [id],
+          limit: 1,
+        );
+        if (pending.isNotEmpty) return;
+      }
+      if (acknowledgedOperationId != null) {
+        // Remove the acknowledged edit from optimistic overlays, but restore
+        // it on rollback if reconciling the server response does not commit.
+        await txn.delete(
+          'sync_operations',
+          where: 'operation_id = ? AND component_id = ?',
+          whereArgs: [acknowledgedOperationId, id],
+        );
+      }
       final appliedVersion = await txn.query(
         'sync_versions',
         columns: ['revision'],
@@ -435,9 +677,33 @@ class ComponentDao {
       final knownRevision = appliedVersion.isEmpty
           ? -1
           : (appliedVersion.first['revision'] as num?)?.toInt() ?? -1;
-      if (revision <= knownRevision) return;
+      if (reconcileReadOnlyActor != null && change['found'] == false) {
+        if (knownRevision >= 0) {
+          throw StateError('A previously synced inventory record is missing.');
+        }
+        await txn.delete('components', where: 'id = ?', whereArgs: [id]);
+        await _finishReadOnlyRefresh(txn, reconcileReadOnlyActor, id);
+        return;
+      }
+      if (refreshAcknowledgedStockTap && revision < knownRevision) {
+        throw StateError('Stock acknowledgement is older than the local base.');
+      }
+      if (revision < knownRevision ||
+          (revision == knownRevision &&
+              reconcileReadOnlyActor == null &&
+              !refreshAcknowledgedStockTap)) {
+        return;
+      }
       if (change['deleted'] == true) {
         if (change['purged'] == true) {
+          // A permanent tombstone cannot be restored. Save unsent changes
+          // before removing their queue entries or releasing any cached photo.
+          await _preserveRejectedOperations(
+            txn,
+            "component_id = ? AND kind <> 'delete'",
+            [id],
+            'component_permanently_removed',
+          );
           final cached = await txn.query(
             'sync_state',
             columns: ['value'],
@@ -460,7 +726,9 @@ class ComponentDao {
                 ? null
                 : active.first['image']?.toString();
           }
-          if (cachedPath != null && await File(cachedPath).exists()) {
+          if (cachedPath != null &&
+              !await _rejectedOperationKeepsPhoto(txn, id, cachedPath) &&
+              await File(cachedPath).exists()) {
             await File(cachedPath).delete();
           }
           await txn.delete(
@@ -477,12 +745,9 @@ class ComponentDao {
             whereArgs: [id],
           );
         }
+        // An archive can still have a queued restore and later dependent
+        // edits. Let the server decide in queue order rather than dropping them.
         await txn.delete('components', where: 'id = ?', whereArgs: [id]);
-        await txn.delete(
-          'sync_operations',
-          where: 'component_id = ?',
-          whereArgs: [id],
-        );
         await txn.insert('sync_tombstones', {
           'component_id': id,
           'revision': revision,
@@ -491,6 +756,9 @@ class ComponentDao {
           'component_id': id,
           'revision': revision,
         }, conflictAlgorithm: ConflictAlgorithm.replace);
+        if (reconcileReadOnlyActor != null) {
+          await _finishReadOnlyRefresh(txn, reconcileReadOnlyActor, id);
+        }
         return;
       }
       final tombstone = await txn.query(
@@ -565,29 +833,18 @@ class ComponentDao {
         whereArgs: [id],
         orderBy: 'queue_id ASC',
       );
-      for (final operation in operations) {
-        if (operation['kind'] != 'patch') continue;
-        try {
-          final payload = jsonDecode(
-            operation['payload']?.toString() ?? '{}',
-          ) as Map<String, dynamic>;
-          final changes = payload['changes'];
-          if (changes is Map) {
-            incoming.addAll(Map<String, dynamic>.from(changes));
-          }
-        } catch (_) {
-          // Keep the server copy if a corrupt pending patch cannot be replayed.
-        }
-      }
       await txn.insert(
         'components',
-        _componentRow(incoming),
+        _componentRow(projectPendingComponent(incoming, operations)),
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
       await txn.insert('sync_versions', {
         'component_id': id,
         'revision': revision,
       }, conflictAlgorithm: ConflictAlgorithm.replace);
+      if (reconcileReadOnlyActor != null) {
+        await _finishReadOnlyRefresh(txn, reconcileReadOnlyActor, id);
+      }
     });
   }
 

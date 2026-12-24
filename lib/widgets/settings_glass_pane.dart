@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
@@ -627,6 +627,8 @@ class _SettingsGlassPaneState extends ConsumerState<SettingsGlassPane> {
   }
 
   Widget _buildAdminSection() {
+    final auth = ref.watch(authViewModelProvider);
+    if (!auth.isAdmin) return const SizedBox.shrink();
     final users = ref.watch(adminUsersProvider);
     final audit = ref.watch(adminAuditProvider);
     return Column(
@@ -639,7 +641,9 @@ class _SettingsGlassPaneState extends ConsumerState<SettingsGlassPane> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Text(
-                'Approve accounts and assign VIEW or VIEW & EDIT access.',
+                auth.isSuperAdmin
+                    ? 'Approve or reject sign-ups, and manage administrators.'
+                    : 'Approve or reject sign-ups. Only the super admin can change administrator access.',
                 style: AppTypography.caption(color: AppColors.dim),
               ),
               const SizedBox(height: 10),
@@ -659,6 +663,10 @@ class _SettingsGlassPaneState extends ConsumerState<SettingsGlassPane> {
                           final status =
                               user['status']?.toString() ?? 'pending';
                           final role = user['role']?.toString() ?? 'viewer';
+                          final confirmed = user['emailConfirmed'] == true;
+                          final protected =
+                              role == 'super_admin' ||
+                              (role == 'admin' && !auth.isSuperAdmin);
                           final name = user['displayName']?.toString().trim();
                           final email = user['email']?.toString() ?? '';
                           final devices =
@@ -706,12 +714,9 @@ class _SettingsGlassPaneState extends ConsumerState<SettingsGlassPane> {
                                     spacing: 6,
                                     runSpacing: 6,
                                     children: [
-                                      for (final grant in const [
-                                        ('APPROVE VIEW', 'viewer'),
-                                        ('APPROVE EDIT', 'editor'),
-                                      ])
+                                      if (confirmed)
                                         TerminalButton(
-                                          label: grant.$1,
+                                          label: 'APPROVE',
                                           compact: true,
                                           onPressed: () async {
                                             try {
@@ -720,7 +725,7 @@ class _SettingsGlassPaneState extends ConsumerState<SettingsGlassPane> {
                                                   .setAccess(
                                                     user,
                                                     'active',
-                                                    grant.$2,
+                                                    'viewer',
                                                   );
                                             } catch (e) {
                                               if (mounted) {
@@ -734,7 +739,7 @@ class _SettingsGlassPaneState extends ConsumerState<SettingsGlassPane> {
                                           },
                                         ),
                                       TerminalButton(
-                                        label: 'DENY',
+                                        label: 'REJECT',
                                         compact: true,
                                         variant: TerminalButtonVariant.danger,
                                         onPressed: () async {
@@ -763,20 +768,23 @@ class _SettingsGlassPaneState extends ConsumerState<SettingsGlassPane> {
                                   const SizedBox(height: 6),
                                   Row(
                                     children: [
-                                      if (role == 'admin')
+                                      if (protected)
                                         Expanded(
                                           child: Text(
-                                            'SOLE CONFIGURED ADMIN',
+                                            role == 'super_admin'
+                                                ? 'SUPER ADMIN'
+                                                : 'ADMIN',
                                             style: AppTypography.caption(
                                               color: AppColors.dim,
                                             ),
                                           ),
                                         )
-                                      else
+                                      else if (auth.isSuperAdmin &&
+                                          status == 'active')
                                         Expanded(
                                           child: DropdownButton<String>(
-                                            value: role == 'editor'
-                                                ? 'editor'
+                                            value: role == 'admin'
+                                                ? 'admin'
                                                 : 'viewer',
                                             isExpanded: true,
                                             dropdownColor:
@@ -790,8 +798,8 @@ class _SettingsGlassPaneState extends ConsumerState<SettingsGlassPane> {
                                                 child: Text('VIEW'),
                                               ),
                                               DropdownMenuItem(
-                                                value: 'editor',
-                                                child: Text('VIEW & EDIT'),
+                                                value: 'admin',
+                                                child: Text('ADMIN'),
                                               ),
                                             ],
                                             onChanged: (next) async {
@@ -821,7 +829,9 @@ class _SettingsGlassPaneState extends ConsumerState<SettingsGlassPane> {
                                             },
                                           ),
                                         ),
-                                      if (role != 'admin') ...[
+                                      if (!protected &&
+                                          (confirmed ||
+                                              status == 'active')) ...[
                                         const SizedBox(width: 6),
                                         TerminalButton(
                                           label: status == 'disabled'

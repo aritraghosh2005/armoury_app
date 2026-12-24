@@ -7,7 +7,6 @@ import '../core/repositories/component_repository.dart';
 import '../core/repositories/i_component_repository.dart';
 import '../core/sync/backend_api.dart';
 import '../core/sync/sync_coordinator.dart';
-import '../services/initial_data_service.dart';
 import '../services/supabase_auth_service.dart';
 
 final databaseProvider = Provider<DatabaseProvider>(
@@ -25,13 +24,6 @@ final contentDaoProvider = Provider<ContentDao>(
 final componentRepositoryProvider = Provider<IComponentRepository>(
   (ref) => ComponentRepository(ref.watch(componentDaoProvider)),
 );
-
-final initialDataServiceProvider = Provider<InitialDataService>((ref) {
-  return InitialDataService(
-    dao: ref.watch(componentDaoProvider),
-    repository: ref.watch(componentRepositoryProvider),
-  );
-});
 
 final backendApiProvider = Provider<BackendApi>((ref) => BackendApi());
 

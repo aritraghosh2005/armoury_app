@@ -1,5 +1,4 @@
-import 'package:flutter/material.dart';
-import 'package:google_fonts/google_fonts.dart';
+import 'package:material_ui/material_ui.dart';
 
 class AppColors {
   /// Global state flag indicating whether Light mode is active
@@ -50,6 +49,8 @@ class AppColors {
   static const Color purgeBgActive = Color(0xFF6B0000);
 }
 
+const _armouryMonoFamily = 'JetBrainsMono';
+
 class AppTypography {
   static TextStyle mono({
     double fontSize = 13,
@@ -59,7 +60,8 @@ class AppTypography {
     double? height,
     TextDecoration? decoration,
   }) {
-    return GoogleFonts.jetBrainsMono(
+    return TextStyle(
+      fontFamily: _armouryMonoFamily,
       fontSize: fontSize,
       fontWeight: fontWeight,
       color: color ?? AppColors.fg,
@@ -107,7 +109,6 @@ class AppTypography {
 }
 
 ThemeData buildTerminalTheme({bool isLight = false}) {
-  final monoFontFamily = GoogleFonts.jetBrainsMono().fontFamily;
   final base = isLight ? ThemeData.light(useMaterial3: true) : ThemeData.dark(useMaterial3: true);
   return base.copyWith(
     scaffoldBackgroundColor: AppColors.bg,
@@ -127,7 +128,7 @@ ThemeData buildTerminalTheme({bool isLight = false}) {
             onSurface: AppColors.fg,
           ),
     textTheme: base.textTheme.apply(
-      fontFamily: monoFontFamily,
+      fontFamily: _armouryMonoFamily,
       bodyColor: AppColors.fg,
       displayColor: AppColors.fg,
     ),

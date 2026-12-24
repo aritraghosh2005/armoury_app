@@ -1,9 +1,10 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/theme.dart';
 import '../models/component.dart';
 import '../providers/theme_provider.dart';
+import '../providers/viewmodels/armoury_viewmodel.dart';
 import '../providers/viewmodels/auth_viewmodel.dart';
 import 'component_image_view.dart';
 import 'new_component_sheet.dart';
@@ -20,6 +21,7 @@ import 'terminal_button.dart';
 class ItemDetailSheet extends ConsumerWidget {
   final Component component;
   final ValueChanged<Component> onUpdate;
+  final ValueChanged<int> onAdjustQuantity;
   final ValueChanged<String> onDelete;
   final ValueChanged<Component>? onEdit;
 
@@ -27,6 +29,7 @@ class ItemDetailSheet extends ConsumerWidget {
     super.key,
     required this.component,
     required this.onUpdate,
+    required this.onAdjustQuantity,
     required this.onDelete,
     this.onEdit,
   });
@@ -35,6 +38,7 @@ class ItemDetailSheet extends ConsumerWidget {
     BuildContext context, {
     required Component component,
     required ValueChanged<Component> onUpdate,
+    required ValueChanged<int> onAdjustQuantity,
     required ValueChanged<String> onDelete,
     ValueChanged<Component>? onEdit,
   }) {
@@ -47,6 +51,7 @@ class ItemDetailSheet extends ConsumerWidget {
       builder: (_) => ItemDetailSheet(
         component: component,
         onUpdate: onUpdate,
+        onAdjustQuantity: onAdjustQuantity,
         onDelete: onDelete,
         onEdit: onEdit,
       ),
@@ -70,6 +75,14 @@ class ItemDetailSheet extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final isLight = ref.watch(themeProvider);
     final canEdit = ref.watch(authViewModelProvider).canEdit;
+    final quantity = ref.watch(
+      armouryViewModelProvider.select((inventory) {
+        for (final item in inventory.value?.items ?? const <Component>[]) {
+          if (item.id == component.id) return item.qty;
+        }
+        return component.qty;
+      }),
+    );
     final systemBottom = MediaQuery.of(context).viewPadding.bottom;
     final isButtonNav = systemBottom > 24.0;
     final bottomInset = isButtonNav
@@ -306,7 +319,7 @@ class ItemDetailSheet extends ConsumerWidget {
                       Row(
                         children: [
                           Text(
-                            'QTY: ${component.qty}',
+                            'QTY: $quantity',
                             style: AppTypography.mono(
                               fontSize: 13,
                               fontWeight: FontWeight.bold,
@@ -317,14 +330,8 @@ class ItemDetailSheet extends ConsumerWidget {
                           TerminalButton(
                             label: '-',
                             compact: true,
-                            onPressed: canEdit && component.qty > 0
-                                ? () {
-                                    onUpdate(
-                                      component.copyWith(
-                                        qty: component.qty - 1,
-                                      ),
-                                    );
-                                  }
+                            onPressed: canEdit && quantity > 0
+                                ? () => onAdjustQuantity(-1)
                                 : null,
                           ),
                           const SizedBox(width: 4),
@@ -332,13 +339,7 @@ class ItemDetailSheet extends ConsumerWidget {
                             label: '+',
                             compact: true,
                             onPressed: canEdit
-                                ? () {
-                                    onUpdate(
-                                      component.copyWith(
-                                        qty: component.qty + 1,
-                                      ),
-                                    );
-                                  }
+                                ? () => onAdjustQuantity(1)
                                 : null,
                           ),
                         ],
@@ -410,9 +411,9 @@ class ItemDetailSheet extends ConsumerWidget {
                             NewComponentSheet.showEdit(
                               context,
                               component: component,
-                              onUpdate: (updated) async {
-                                onUpdate(updated);
-                              },
+                              onUpdate: (changes) async => await ref
+                                  .read(armouryViewModelProvider.notifier)
+                                  .updateComponent(component.id, changes),
                               onDelete: (id) async => onDelete(id),
                             );
                           }

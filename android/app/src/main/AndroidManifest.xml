@@ -6,13 +6,16 @@
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/>
 
     <application
-        android:label="Armoury"
+        android:label="${armouryAppLabel}"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
-        android:usesCleartextTraffic="true">
+        android:allowBackup="false"
+        android:fullBackupContent="@xml/armoury_full_backup"
+        android:dataExtractionRules="@xml/armoury_data_extraction"
+        android:usesCleartextTraffic="false">
         <activity
-            android:name=".MainActivity"
+            android:name="com.armoury.MainActivity"
             android:exported="true"
             android:launchMode="singleTop"
             android:taskAffinity=""

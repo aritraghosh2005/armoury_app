@@ -8,10 +8,10 @@ import 'package:flutter/foundation.dart';
 import 'package:intl/intl.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
-import 'package:sqflite/sqflite.dart';
 
 import '../core/database/database_provider.dart';
 import '../core/sync/backend_api.dart';
+import '../core/sync/operation_id.dart';
 import '../core/database/component_dao.dart';
 import 'backup_models.dart';
 import 'inventory_package_codec.dart';
@@ -20,19 +20,28 @@ export 'backup_models.dart';
 export 'inventory_package_codec.dart';
 
 class BackupService {
+  static const _maxArchiveBytes = 64 * 1024 * 1024;
+
   final DatabaseProvider _databaseProvider;
   final Dio _dio;
   final BackendApi? backendApi;
+  final Future<Directory> Function() _documentsDirectory;
 
-  BackupService(this._databaseProvider, {Dio? dio, this.backendApi})
-    : _dio =
-          dio ??
-          Dio(
-            BaseOptions(
-              connectTimeout: const Duration(seconds: 5),
-              receiveTimeout: const Duration(seconds: 20),
-            ),
-          );
+  BackupService(
+    this._databaseProvider, {
+    Dio? dio,
+    this.backendApi,
+    Future<Directory> Function()? documentsDirectory,
+  }) : _documentsDirectory =
+           documentsDirectory ?? getApplicationDocumentsDirectory,
+       _dio =
+           dio ??
+           Dio(
+             BaseOptions(
+               connectTimeout: const Duration(seconds: 5),
+               receiveTimeout: const Duration(seconds: 20),
+             ),
+           );
 
   Future<BackupExportResult> exportInventoryPackageWithPicker() async {
     try {
@@ -346,12 +355,28 @@ class BackupService {
     }
   }
 
-  /// Opens the native folder tree / file browser so the user can navigate
-  /// to their intended `.zip` backup file and restore the repository.
+  String _requireBackupImport({bool overwrite = false}) {
+    final account = backendApi?.authenticatedAccountKey;
+    if (backendApi?.canWrite != true ||
+        backendApi?.isAuthenticated != true ||
+        account == null ||
+        account.isEmpty) {
+      throw StateError('Only approved admins can import inventory backups.');
+    }
+    if (overwrite) {
+      throw StateError(
+        'Replacing shared inventory from a backup is not supported.',
+      );
+    }
+    return account;
+  }
+
+  /// Opens a file picker to add missing inventory from a legacy backup.
   Future<BackupImportResult> importBackupWithPicker({
-    bool overwrite = true,
+    bool overwrite = false,
   }) async {
     try {
+      _requireBackupImport(overwrite: overwrite);
       final picked = await FilePicker.pickFile(
         type: FileType.custom,
         allowedExtensions: ['zip', 'orcus'],
@@ -363,7 +388,9 @@ class BackupService {
       }
 
       final fileName = picked.name;
-      final bytes = await picked.xFile.readAsBytes();
+      final file = picked.xFile;
+      _checkArchiveSize(await file.length());
+      final bytes = await file.readAsBytes();
 
       if (bytes.isEmpty) {
         return BackupImportResult.failure(
@@ -387,118 +414,155 @@ class BackupService {
     }
   }
 
-  /// Restores components and image assets from a byte buffer of a `.zip` archive
+  /// Adds missing rows from a legacy backup. It never replaces existing
+  /// inventory, clears queued edits, or turns an absent row into a delete.
   Future<int> restoreBackupFromBytes(
     List<int> bytes, {
-    bool overwrite = true,
+    bool overwrite = false,
   }) async {
-    final zipDecoder = ZipDecoder();
-    final archive = zipDecoder.decodeBytes(bytes);
-
-    ArchiveFile? manifestFile;
-    final List<ArchiveFile> imageFiles = [];
-
-    for (final file in archive) {
-      if (!file.isFile) continue;
-      final lowerName = file.name.toLowerCase();
-      if (file.name == 'armoury_database.json' || lowerName.endsWith('.json')) {
-        manifestFile = file;
-      } else if (file.name.startsWith('images/') ||
-          lowerName.endsWith('.jpg') ||
-          lowerName.endsWith('.jpeg') ||
-          lowerName.endsWith('.png') ||
-          lowerName.endsWith('.webp')) {
-        imageFiles.add(file);
-      }
-    }
-
-    if (manifestFile == null) {
+    final actor = _requireBackupImport(overwrite: overwrite);
+    _checkArchiveSize(bytes.length);
+    final archive = ZipDecoder().decodeBytes(bytes);
+    final manifests = archive.files
+        .where((file) => file.isFile && file.name == 'armoury_database.json')
+        .toList();
+    if (manifests.length != 1 || manifests.single.size > 8 * 1024 * 1024) {
       throw const FormatException(
-        'Invalid backup archive: missing database manifest in zip.',
+        'This ZIP must contain one valid Armoury backup manifest.',
       );
     }
-
-    // 1. Unpack images into component_images directory
-    final appDir = await getApplicationDocumentsDirectory();
-    final targetImagesDir = Directory(p.join(appDir.path, 'component_images'));
-    if (!await targetImagesDir.exists()) {
-      await targetImagesDir.create(recursive: true);
+    final decoded = jsonDecode(
+      utf8.decode(manifests.single.content as List<int>),
+    );
+    if (decoded is! Map<String, dynamic> ||
+        decoded['app'] != 'ORCUS_ARMOURY' ||
+        decoded['version'] != 1 ||
+        decoded['components'] is! List) {
+      throw const FormatException('This is not an Armoury inventory backup.');
     }
 
-    final restoredImagePaths = <String, String>{};
-    for (final img in imageFiles) {
-      try {
-        final cleanName = p.basename(img.name);
-        final content = img.content as List<int>;
-        final targetImgFile = File(p.join(targetImagesDir.path, cleanName));
-        await targetImgFile.writeAsBytes(content);
-        restoredImagePaths[cleanName] = targetImgFile.path;
-      } catch (e) {
-        debugPrint('[BackupService] Failed writing image ${img.name}: $e');
+    final ids = <String>{};
+    final components = <Map<String, dynamic>>[];
+    for (final row in decoded['components'] as List) {
+      if (row is! Map<String, dynamic> ||
+          row['id'] is! String ||
+          !RegExp(r'^[A-Za-z0-9_-]{1,128}$').hasMatch(row['id'] as String) ||
+          !ids.add(row['id'] as String) ||
+          (row['qty'] != null && row['qty'] is! num)) {
+        throw const FormatException(
+          'The backup contains an invalid or duplicate inventory row.',
+        );
       }
+      components.add(row);
     }
 
-    // 2. Parse database manifest
-    final manifestBytes = manifestFile.content as List<int>;
-    final jsonStr = utf8.decode(manifestBytes);
-    final data = jsonDecode(jsonStr) as Map<String, dynamic>;
+    final photos = <String, ArchiveFile>{};
+    for (final file in archive.files) {
+      if (!file.isFile ||
+          !RegExp(
+            r'^images/[^/\\]+\.(?:png|jpe?g|webp)$',
+            caseSensitive: false,
+          ).hasMatch(file.name)) {
+        continue;
+      }
+      final name = p.posix.basename(file.name);
+      if (photos.containsKey(name)) {
+        throw const FormatException(
+          'The backup contains duplicate photo names.',
+        );
+      }
+      photos[name] = file;
+    }
 
-    final components = (data['components'] as List<dynamic>? ?? [])
-        .cast<Map<String, dynamic>>();
-    final appContent = (data['app_content'] as List<dynamic>? ?? [])
-        .cast<Map<String, dynamic>>();
-    for (final row in components) {
-      final image = row['image']?.toString();
-      if (image == null || image.isEmpty || image == 'none') continue;
-      final uri = Uri.tryParse(image);
-      if (uri != null && uri.hasScheme) continue;
-      final archiveName = p.basename(image.replaceAll('\\', '/'));
-      final restoredPath = restoredImagePaths[archiveName];
-      if (restoredPath != null) row['image'] = restoredPath;
+    final createdPhotos = <File>[];
+    var photoBytes = 0;
+    Future<String?> importPhoto(String? reference) async {
+      if (reference == null || reference.isEmpty || reference == 'none') {
+        return null;
+      }
+      final name = p.posix.basename(reference.replaceAll('\\', '/'));
+      final image = photos[name];
+      if (image == null || image.size <= 0 || image.size > 5 * 1024 * 1024) {
+        throw const FormatException(
+          'A missing item has a photo that is absent or too large in this ZIP.',
+        );
+      }
+      photoBytes += image.size;
+      if (photoBytes > 64 * 1024 * 1024) {
+        throw const FormatException(
+          'The backup contains too many photos to import on the device.',
+        );
+      }
+      final base = await _documentsDirectory();
+      final dir = Directory(p.join(base.path, 'component_images'));
+      await dir.create(recursive: true);
+      final ext = p.extension(name).toLowerCase();
+      final target = File(p.join(dir.path, 'import_${newOperationId()}$ext'));
+      createdPhotos.add(target);
+      final data = image.content as List<int>;
+      if (data.length != image.size) {
+        throw const FormatException(
+          'A backup photo did not match its declared size.',
+        );
+      }
+      await target.writeAsBytes(data, flush: true);
+      // A permanent purge may delete this path; each item owns its copy.
+      return target.path;
     }
 
     final db = await _databaseProvider.database;
-    var restoredCount = 0;
-
-    await db.transaction((txn) async {
-      final previousRows = await txn.query('components', columns: ['id']);
-      if (overwrite) {
-        await txn.delete('components');
-        await txn.delete('app_content');
+    try {
+      return await db.transaction((txn) async {
+        var restored = 0;
+        for (final row in components) {
+          if (_requireBackupImport() != actor) {
+            throw StateError(
+              'The signed-in account changed during the backup import.',
+            );
+          }
+          if (await ComponentDao.importMissingBackupComponent(
+            txn,
+            row,
+            actorKey: actor,
+            importPhoto: importPhoto,
+          )) {
+            restored++;
+          }
+        }
+        // Historical backups can include site content; only inventory migrates.
+        if (_requireBackupImport() != actor) {
+          throw StateError(
+            'The signed-in account changed during the backup import.',
+          );
+        }
+        return restored;
+      });
+    } catch (_) {
+      for (final photo in createdPhotos) {
+        try {
+          if (await photo.exists()) await photo.delete();
+        } on FileSystemException {
+          // Only paths created by this failed import are eligible for cleanup.
+        }
       }
-
-      for (final row in components) {
-        await txn.insert(
-          'components',
-          row,
-          conflictAlgorithm: ConflictAlgorithm.replace,
-        );
-        restoredCount++;
-      }
-
-      for (final row in appContent) {
-        await txn.insert(
-          'app_content',
-          row,
-          conflictAlgorithm: ConflictAlgorithm.replace,
-        );
-      }
-      await ComponentDao.enqueueRestoredState(
-        txn,
-        previousRows: previousRows,
-        restoredRows: components,
-        overwrite: overwrite,
-      );
-    });
-
-    return restoredCount;
+      rethrow;
+    }
   }
 
-  /// Restores components and image assets from a standard `.zip` backup file
+  static void _checkArchiveSize(int bytes) {
+    if (bytes > _maxArchiveBytes) {
+      throw const FormatException(
+        'This ZIP is too large to import on the device.',
+      );
+    }
+  }
+
   Future<int> restoreBackupFromZip(
     File zipFile, {
     bool overwrite = false,
   }) async {
+    _requireBackupImport(overwrite: overwrite);
+    _checkArchiveSize(await zipFile.length());
     final bytes = await zipFile.readAsBytes();
     return restoreBackupFromBytes(bytes, overwrite: overwrite);
   }

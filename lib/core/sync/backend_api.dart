@@ -3,17 +3,15 @@ import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import 'backend_configuration.dart';
+
 /// Supabase RPC and Storage boundary for the app. ViewModels and widgets do not
 /// know the PostgREST schema or storage bucket layout.
 class BackendApi {
-  static const configuredBaseUrl = String.fromEnvironment(
-    'SUPABASE_URL',
-    defaultValue: '',
-  );
-  static const configuredPublishableKey = String.fromEnvironment(
-    'SUPABASE_PUBLISHABLE_KEY',
-    defaultValue: '',
-  );
+  static String get configuredBaseUrl =>
+      BackendConfiguration.current?.url ?? '';
+  static String get configuredPublishableKey =>
+      BackendConfiguration.current?.publishableKey ?? '';
   final SupabaseClient? _client;
   final Dio _http = Dio();
   final String baseUrl;
@@ -42,6 +40,7 @@ class BackendApi {
       _client?.auth.currentSession != null && _deviceId != null;
   bool get canWrite => _writeEnabled;
   SupabaseClient? get client => _client;
+  String? get authenticatedAccountKey => _client?.auth.currentUser?.id;
   Map<String, String> get authHeaders {
     final session = _client?.auth.currentSession;
     if (session == null) return const {};
@@ -134,6 +133,26 @@ class BackendApi {
     }),
   );
 
+  Future<Map<String, dynamic>> adjustQuantity(
+    String id,
+    int delta,
+    String operationId,
+  ) async => _asMap(
+    await _rpc('armoury_adjust_quantity', {
+      'p_device_id': _requireDevice(),
+      'p_operation_id': operationId,
+      'p_component_id': id,
+      'p_delta': delta,
+    }),
+  );
+
+  Future<Map<String, dynamic>> componentForReconcile(String id) async => _asMap(
+    await _rpc('armoury_component_for_reconcile', {
+      'p_device_id': _requireDevice(),
+      'p_component_id': id,
+    }),
+  );
+
   Future<List<Map<String, dynamic>>> getArchive() async => _items(
     await _rpc('armoury_list_archive', {'p_device_id': _requireDevice()}),
   );
@@ -145,6 +164,9 @@ class BackendApi {
           'p_limit': limit,
         }),
       );
+
+  Future<Map<String, dynamic>> currentAccess() async =>
+      _asMap(await _rpc('armoury_current_access', const {}));
 
   Future<List<Map<String, dynamic>>> getAdminUsers() async => _items(
     await _rpc('armoury_admin_list_users', {'p_device_id': _requireDevice()}),
@@ -251,12 +273,23 @@ class BackendApi {
   }) async {
     final value = image?.trim();
     if (value == null || value.isEmpty || value == 'none') return value;
-    final uri = Uri.tryParse(value);
-    if (uri?.scheme == 'storage' || uri?.hasScheme == true) return value;
-    final file = File(value);
-    if (!await file.exists()) return 'none';
+    // A drive letter is a native path prefix, not a remote URI scheme.
+    final drivePath = RegExp(r'^[a-zA-Z]:[\\/]').hasMatch(value);
+    final uri = drivePath ? null : Uri.tryParse(value);
+    final scheme = uri?.scheme;
+    if (scheme == 'storage' || scheme == 'http' || scheme == 'https') {
+      return value;
+    }
+    if (uri?.hasScheme == true && scheme != 'file') {
+      throw const FormatException('Unsupported photo reference');
+    }
+    final path = scheme == 'file' ? uri!.toFilePath() : value;
+    if (!await File(path).exists()) {
+      // Keep the queued replacement intact. A missing file is not removal.
+      throw const FileSystemException('Local photo unavailable');
+    }
     return uploadImage(
-      value,
+      path,
       componentId: componentId,
       operationId: operationId,
     );
@@ -267,10 +300,7 @@ class BackendApi {
   Map<String, String> headersForImage(String _) {
     final deviceId = _deviceId;
     final deviceHeader = deviceId == null ? null : 'x-armoury-device-id';
-    return {
-      ...authHeaders,
-      ?deviceHeader: deviceId ?? '',
-    };
+    return {...authHeaders, ?deviceHeader: deviceId ?? ''};
   }
 
   String _mediaUrl(String path) {
@@ -282,6 +312,8 @@ class BackendApi {
 
   Future<dynamic> _rpc(String function, Map<String, dynamic> parameters) async {
     final client = _requiredClient;
+    final requestUserId = client.auth.currentUser?.id;
+    final requestDeviceId = _deviceId;
     try {
       final result = await client.rpc(function, params: parameters);
       return result;
@@ -292,9 +324,13 @@ class BackendApi {
         'P0002' => 410,
         _ => 400,
       };
-      if (status == 403) {
+      if (status == 403 &&
+          requestUserId == client.auth.currentUser?.id &&
+          requestDeviceId == _deviceId) {
         final accessCode = _accessCode(error.message);
-        if (accessCode == 'read_only') _writeEnabled = false;
+        if (accessCode == 'read_only' || accessCode == 'admin_mfa_required') {
+          _writeEnabled = false;
+        }
         onAccessDenied?.call(accessCode);
       }
       throw ArmouryRemoteException(code, error.message, status);
@@ -306,8 +342,10 @@ class BackendApi {
       'account_pending',
       'account_disabled',
       'device_not_registered',
+      'email_confirmation_required',
       'read_only',
       'admin_required',
+      'admin_mfa_required',
     ]) {
       if (message.contains(code)) return code;
     }

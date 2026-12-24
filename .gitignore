@@ -47,3 +47,13 @@ app.*.map.json
 
 # Scratch & temporary workspace files
 scratch/
+.verification/
+supabase/seed-assets/
+*.jks
+*.keystore
+*.dpapi
+*.apk
+*.aab
+*.env.local
+__pycache__/
+android/.kotlin/

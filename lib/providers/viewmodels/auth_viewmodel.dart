@@ -1,8 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:gotrue/gotrue.dart'
     show AuthException, AuthRetryableFetchException;
 
 import '../app_providers.dart';
+import '../../services/armoury_password_recovery.dart';
+import '../../services/supabase_auth_service.dart';
 
 enum AuthFailureAction { general, signUp, sendEmail }
 
@@ -12,46 +16,78 @@ final authViewModelProvider = NotifierProvider<AuthViewModel, AuthState>(
 
 class AuthState {
   final bool isLoading;
+  final bool isRestoringSession;
   final String? email;
   final String? accountKey;
   final String? status;
   final String? role;
   final bool offline;
+  final bool needsAdminMfa;
   final bool emailConfirmationSent;
+  final bool emailConfirmationComplete;
   final bool passwordRecoveryCodeSent;
   final bool passwordRecoveryComplete;
+  final List<ResetFactor> recoveryAuthenticators;
   final String? error;
 
   const AuthState({
     this.isLoading = false,
+    this.isRestoringSession = false,
     this.email,
     this.accountKey,
     this.status,
     this.role,
     this.offline = false,
+    this.needsAdminMfa = false,
     this.emailConfirmationSent = false,
+    this.emailConfirmationComplete = false,
     this.passwordRecoveryCodeSent = false,
     this.passwordRecoveryComplete = false,
+    this.recoveryAuthenticators = const [],
     this.error,
   });
-  bool get isAuthenticated => email != null && status == 'active';
+  bool get isAuthenticated =>
+      email != null && status == 'active' && !needsAdminMfa;
   bool get isPending => email != null && status == 'pending';
   bool get isDisabled => email != null && status == 'disabled';
-  bool get canEdit => isAuthenticated && (role == 'editor' || role == 'admin');
-  bool get isAdmin => isAuthenticated && role == 'admin';
+  bool get isSuperAdmin => isAuthenticated && role == 'super_admin';
+  bool get isAdmin =>
+      isAuthenticated && (role == 'admin' || role == 'super_admin');
+  bool get canEdit => isAdmin;
 }
 
 class AuthViewModel extends Notifier<AuthState> {
+  ArmouryPasswordRecovery? _passwordRecovery;
+  bool _adminMfaBusy = false;
   bool _checkingApproval = false;
+  bool _refreshingActiveAccess = false;
   @override
   AuthState build() {
+    ref.onDispose(_abandonPasswordRecovery);
     ref.read(backendApiProvider).onAccessDenied = _handleAccessDenied;
-    return const AuthState();
+    return const AuthState(isRestoringSession: true);
   }
 
   void _handleAccessDenied(String code) {
-    if (code == 'account_pending' || code == 'account_disabled') {
+    if (code == 'admin_mfa_required' && state.isAdmin) {
+      final access = state;
       ref.read(syncCoordinatorProvider).stop();
+      ref.read(supabaseAuthServiceProvider).suspendLocalAccess();
+      state = AuthState(
+        email: access.email,
+        accountKey: access.accountKey,
+        status: access.status,
+        role: access.role,
+        needsAdminMfa: true,
+      );
+      return;
+    }
+    if (code == 'account_pending' ||
+        code == 'account_disabled' ||
+        code == 'device_not_registered' ||
+        code == 'email_confirmation_required') {
+      ref.read(syncCoordinatorProvider).stop();
+      ref.read(backendApiProvider).clearIdentity();
       state = AuthState(
         email: state.email,
         accountKey: state.accountKey,
@@ -71,7 +107,8 @@ class AuthViewModel extends Notifier<AuthState> {
   }
 
   Future<void> restoreSession() async {
-    state = const AuthState(isLoading: true);
+    if (_passwordRecovery != null || state.passwordRecoveryCodeSent) return;
+    state = const AuthState(isLoading: true, isRestoringSession: true);
     try {
       final account = await ref
           .read(supabaseAuthServiceProvider)
@@ -85,9 +122,50 @@ class AuthViewModel extends Notifier<AuthState> {
         status: account?.status,
         role: account?.role,
         offline: account?.offline ?? false,
+        needsAdminMfa: account?.needsAdminMfa ?? false,
       );
     } catch (error) {
       state = AuthState(error: _message(error));
+    }
+  }
+
+  Future<void> refreshActiveAccess({bool sync = false}) async {
+    final active = state;
+    final accountKey = active.accountKey;
+    if (!active.isAuthenticated ||
+        accountKey == null ||
+        _refreshingActiveAccess) {
+      return;
+    }
+    _refreshingActiveAccess = true;
+    try {
+      final account = await ref
+          .read(supabaseAuthServiceProvider)
+          .refreshActiveAccess(accountKey);
+      if (!identical(active, state) || account == null) return;
+      if (account.canAccessInventory) {
+        final coordinator = ref.read(syncCoordinatorProvider);
+        coordinator.start();
+        if (sync) unawaited(coordinator.syncOnce());
+      } else {
+        ref.read(syncCoordinatorProvider).stop();
+      }
+      if (state.role != account.role ||
+          state.status != account.status ||
+          state.needsAdminMfa != account.needsAdminMfa ||
+          state.offline) {
+        state = AuthState(
+          email: account.email,
+          accountKey: account.accountKey,
+          status: account.status,
+          role: account.role,
+          needsAdminMfa: account.needsAdminMfa,
+        );
+      }
+    } catch (_) {
+      // Keep offline access unchanged if the server cannot be reached.
+    } finally {
+      _refreshingActiveAccess = false;
     }
   }
 
@@ -109,11 +187,92 @@ class AuthViewModel extends Notifier<AuthState> {
         status: account.status,
         role: account.role,
         offline: account.offline,
+        needsAdminMfa: account.needsAdminMfa,
       );
     } catch (_) {
       // Keep the waiting screen visible; the timer and resume callback retry.
     } finally {
       _checkingApproval = false;
+    }
+  }
+
+  String _adminChallengeAccount() {
+    final key = state.accountKey;
+    if (!state.needsAdminMfa || state.status != 'active' || key == null) {
+      throw StateError('No admin verification is pending.');
+    }
+    return key;
+  }
+
+  Future<Map<String, String>> adminAuthenticatorFactors() => ref
+      .read(supabaseAuthServiceProvider)
+      .adminAuthenticatorFactors(_adminChallengeAccount());
+
+  Future<({String id, String secret})> beginAdminEnrollment() async {
+    if (_adminMfaBusy) throw StateError('Verification is already in progress.');
+    final key = _adminChallengeAccount();
+    _adminMfaBusy = true;
+    try {
+      return await ref
+          .read(supabaseAuthServiceProvider)
+          .beginAdminEnrollment(key);
+    } finally {
+      _adminMfaBusy = false;
+    }
+  }
+
+  Future<void> verifyAdminAuthenticator(String factorId, String code) async {
+    if (_adminMfaBusy) throw StateError('Verification is already in progress.');
+    final key = _adminChallengeAccount();
+    _adminMfaBusy = true;
+    try {
+      final account = await ref
+          .read(supabaseAuthServiceProvider)
+          .verifyAdminAuthenticator(key, factorId, code);
+      if (state.accountKey != key || !state.needsAdminMfa) return;
+      if (account.needsAdminMfa) {
+        throw StateError('Connect to verify your Armoury access.');
+      }
+      state = AuthState(
+        email: account.email,
+        accountKey: account.accountKey,
+        status: account.status,
+        role: account.role,
+        offline: account.offline,
+      );
+      if (account.canAccessInventory && !account.offline) {
+        ref.read(syncCoordinatorProvider).start();
+      }
+    } finally {
+      _adminMfaBusy = false;
+    }
+  }
+
+  Future<void> requestMemberCode(String email) =>
+      ref.read(supabaseAuthServiceProvider).requestMemberCode(email);
+
+  Future<void> verifyMemberCode(
+    String email,
+    String code, {
+    required bool invitation,
+  }) async {
+    final account = await ref
+        .read(supabaseAuthServiceProvider)
+        .signInWithMemberCode(email, code, invitation: invitation);
+    if (account.isPrivilegedRole) {
+      await ref.read(supabaseAuthServiceProvider).signOut();
+      throw StateError('Use admin password sign-in for this account.');
+    }
+    state = AuthState(
+      email: account.email,
+      accountKey: account.accountKey,
+      status: account.status,
+      role: account.role,
+      offline: account.offline,
+      needsAdminMfa: account.needsAdminMfa,
+    );
+    if (account.canAccessInventory && !account.offline) {
+      ref.read(syncCoordinatorProvider).start();
     }
   }
 
@@ -133,6 +292,7 @@ class AuthViewModel extends Notifier<AuthState> {
         status: account.status,
         role: account.role,
         offline: account.offline,
+        needsAdminMfa: account.needsAdminMfa,
       );
     } catch (error) {
       state = AuthState(error: _message(error));
@@ -159,6 +319,7 @@ class AuthViewModel extends Notifier<AuthState> {
         status: account.status,
         role: account.role,
         offline: account.offline,
+        needsAdminMfa: account.needsAdminMfa,
       );
     } catch (error) {
       state = AuthState(
@@ -167,7 +328,7 @@ class AuthViewModel extends Notifier<AuthState> {
     }
   }
 
-  Future<void> verifyEmailCode(String code) async {
+  Future<void> verifyEmailCode(String code, {required String password}) async {
     final email = state.email;
     if (email == null) return;
     state = AuthState(
@@ -178,7 +339,7 @@ class AuthViewModel extends Notifier<AuthState> {
     try {
       final account = await ref
           .read(supabaseAuthServiceProvider)
-          .verifySignUpEmail(email, code);
+          .verifySignUpEmail(email, code, password: password);
       if (account.canAccessInventory && !account.offline) {
         ref.read(syncCoordinatorProvider).start(onSynchronized: () async {});
         await ref.read(syncCoordinatorProvider).syncOnce();
@@ -189,12 +350,16 @@ class AuthViewModel extends Notifier<AuthState> {
         status: account.status,
         role: account.role,
         offline: account.offline,
+        needsAdminMfa: account.needsAdminMfa,
       );
     } catch (error) {
       state = AuthState(
         email: email,
-        emailConfirmationSent: true,
-        error: _message(error),
+        emailConfirmationComplete: error is EmailConfirmedNeedsSignInException,
+        emailConfirmationSent: error is! EmailConfirmedNeedsSignInException,
+        error: error is EmailConfirmedNeedsSignInException
+            ? null
+            : _message(error),
       );
     }
   }
@@ -237,6 +402,7 @@ class AuthViewModel extends Notifier<AuthState> {
   }
 
   Future<void> resendPasswordResetCode() async {
+    _abandonPasswordRecovery();
     final email = state.email;
     if (email == null) return;
     state = AuthState(
@@ -261,39 +427,126 @@ class AuthViewModel extends Notifier<AuthState> {
     required String newPassword,
   }) async {
     final email = state.email;
-    if (email == null) return;
+    if (email == null ||
+        state.isLoading ||
+        !state.passwordRecoveryCodeSent ||
+        _passwordRecovery != null) {
+      return;
+    }
     state = AuthState(
       email: email,
       isLoading: true,
       passwordRecoveryCodeSent: true,
     );
+    ArmouryPasswordRecovery? recovery;
     try {
-      await ref
-          .read(supabaseAuthServiceProvider)
-          .completePasswordReset(
-            email: email,
-            token: code,
-            newPassword: newPassword,
-          );
-      ref.read(syncCoordinatorProvider).stop();
-      state = AuthState(email: email, passwordRecoveryComplete: true);
+      recovery = ref.read(supabaseAuthServiceProvider).createPasswordRecovery();
+      _passwordRecovery = recovery;
+      final factors = await recovery.verifyEmail(email, code);
+      if (!identical(_passwordRecovery, recovery)) return;
+      if (factors.isNotEmpty) {
+        state = AuthState(
+          email: email,
+          passwordRecoveryCodeSent: true,
+          recoveryAuthenticators: factors,
+        );
+        return;
+      }
+      await _finishRecoveredPassword(recovery, email, newPassword);
     } catch (error) {
-      state = AuthState(
-        email: email,
-        passwordRecoveryCodeSent: true,
-        error: _message(error),
-      );
+      if (recovery != null && !identical(_passwordRecovery, recovery)) return;
+      _abandonPasswordRecovery();
+      // Even a failed step can consume the one-time email code.
+      state = AuthState(email: email, error: _message(error));
     }
   }
 
+  Future<void> confirmRecoveryAuthenticator({
+    required String factorId,
+    required String code,
+    required String newPassword,
+  }) async {
+    final email = state.email;
+    final recovery = _passwordRecovery;
+    final factors = state.recoveryAuthenticators;
+    if (email == null ||
+        recovery == null ||
+        state.isLoading ||
+        factors.isEmpty) {
+      return;
+    }
+    state = AuthState(
+      email: email,
+      isLoading: true,
+      passwordRecoveryCodeSent: true,
+      recoveryAuthenticators: factors,
+    );
+    try {
+      await recovery.verifyAuthenticator(factorId, code);
+    } catch (error) {
+      if (!identical(_passwordRecovery, recovery)) return;
+      state = AuthState(
+        email: email,
+        passwordRecoveryCodeSent: true,
+        recoveryAuthenticators: factors,
+        error: 'Authenticator verification did not complete. Try again or request a new email code.',
+      );
+      return;
+    }
+    if (identical(_passwordRecovery, recovery)) {
+      await _finishRecoveredPassword(recovery, email, newPassword);
+    }
+  }
+
+  Future<void> _finishRecoveredPassword(
+    ArmouryPasswordRecovery recovery,
+    String email,
+    String newPassword,
+  ) async {
+    try {
+      await recovery.updatePassword(newPassword);
+      if (!identical(_passwordRecovery, recovery)) return;
+      state = AuthState(email: email, passwordRecoveryComplete: true);
+    } catch (_) {
+      if (!identical(_passwordRecovery, recovery)) return;
+      // The server might have committed the change before the response was lost.
+      // Never retry this mutation automatically or claim the old password works.
+      state = AuthState(
+        email: email,
+        error: 'The password change was not confirmed. Try signing in with the new password and your authenticator. If that does not work, request a new reset code.',
+      );
+    } finally {
+      if (identical(_passwordRecovery, recovery)) _abandonPasswordRecovery();
+    }
+  }
+
+  void _abandonPasswordRecovery() {
+    final recovery = _passwordRecovery;
+    _passwordRecovery = null;
+    if (recovery != null) unawaited(recovery.close());
+  }
+
   void cancelPasswordRecovery() {
+    _abandonPasswordRecovery();
     state = AuthState(email: state.email);
   }
 
   Future<void> signOut() async {
-    await ref.read(supabaseAuthServiceProvider).signOut();
-    ref.read(syncCoordinatorProvider).stop();
-    state = const AuthState();
+    if (_adminMfaBusy) return;
+    final coordinator = ref.read(syncCoordinatorProvider);
+    final auth = ref.read(supabaseAuthServiceProvider);
+    // Hide the old account while its in-flight sync drains, and stop new
+    // sign-in, edits and resume callbacks from changing the actor mid-flight.
+    state = const AuthState(isLoading: true, isRestoringSession: true);
+    await coordinator.pauseForSessionChange();
+    try {
+      await auth.signOut();
+      state = const AuthState();
+    } catch (error) {
+      state = AuthState(error: _message(error));
+    } finally {
+      coordinator.finishSessionChange();
+    }
   }
 
   void clearEmailConfirmation() {
@@ -307,9 +560,12 @@ class AuthViewModel extends Notifier<AuthState> {
       status: state.status,
       role: state.role,
       offline: state.offline,
+      needsAdminMfa: state.needsAdminMfa,
       emailConfirmationSent: state.emailConfirmationSent,
+      emailConfirmationComplete: state.emailConfirmationComplete,
       passwordRecoveryCodeSent: state.passwordRecoveryCodeSent,
       passwordRecoveryComplete: state.passwordRecoveryComplete,
+      recoveryAuthenticators: state.recoveryAuthenticators,
       error: message,
     );
   }
@@ -327,6 +583,9 @@ String friendlyAuthErrorMessage(
   Object error, {
   AuthFailureAction action = AuthFailureAction.general,
 }) {
+  if (error is EmailConfirmedNeedsSignInException) {
+    return 'Your email is confirmed. Sign in with your password to continue.';
+  }
   if (error is AuthRetryableFetchException) {
     return 'Could not reach Armoury. Check your internet connection and try again. For a phone using local development, connect it to the computer’s network and use the computer’s LAN address.';
   }
@@ -385,6 +644,9 @@ String friendlyAuthErrorMessage(
   }
 
   final message = error.toString().toLowerCase();
+  if (message.contains('email confirmation is disabled in supabase')) {
+    return 'Email confirmation is disabled for this Supabase project. Enable email confirmation in Auth settings before testing signup.';
+  }
   if (action == AuthFailureAction.signUp &&
       (message.contains('did not create the account') ||
           message.contains('did not create an account'))) {
