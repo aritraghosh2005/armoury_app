@@ -80,6 +80,21 @@ jobs:
         run: deno check --node-modules-dir=none --no-lock supabase/functions/armoury-media/index.ts supabase/functions/armoury-media-gc/index.ts supabase/functions/armoury-email-help/index.ts
       - name: Start isolated Supabase and test migrations
         run: |
+          # In the disposable runner only, allow email login for invited users.
+          # GoTrue maps the email-specific flag to the entire email provider.
+          # Keep global signup disabled and verify both settings before testing.
+          python3 - <<'PY'
+          import pathlib, tomllib
+          path = pathlib.Path("supabase/config.toml")
+          text = path.read_text()
+          before, email = text.split("[auth.email]", 1)
+          email = email.replace("enable_signup = false", "enable_signup = true", 1)
+          config = before + "[auth.email]" + email
+          auth = tomllib.loads(config)["auth"]
+          assert auth["enable_signup"] is False and auth["email"]["enable_signup"] is True
+          assert auth["enable_anonymous_sign_ins"] is False
+          path.write_text(config)
+          PY
           npx --no-install supabase start
           npx --no-install supabase db reset --local --no-seed
           npx --no-install supabase test db

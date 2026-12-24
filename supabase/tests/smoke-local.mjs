@@ -92,6 +92,10 @@ async function latestOtp(email, previous) {
   stop('No six-digit OTP from the configured localhost Mailpit template');
 }
 
+const settings = await request('/auth/v1/settings', {method: 'GET'});
+assert.equal(settings.disable_signup, true, 'Public signup must remain disabled');
+assert.equal(settings.external.email, true, 'Invited accounts need the email provider');
+
 // Confirm the bootstrap identity using the local Auth Admin API only; no
 // messages are sent to the real owner. The ordinary member uses real local OTP.
 const owner = await auth('admin/users', {email: ownerEmail, password: pass, email_confirm: true}, [200, 201], serviceKey);
